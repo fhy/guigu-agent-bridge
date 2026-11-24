@@ -479,10 +479,47 @@ impl SqliteRuntimeStore {
         prompt: &str,
         now: DateTime<Utc>,
     ) -> Result<(), RuntimeError> {
+        self.begin_continuation_inner(lease, delivery_id, prompt, now, false)
+            .await
+    }
+
+    async fn begin_continuation_inner(
+        &self,
+        lease: &Lease,
+        delivery_id: DeliveryId,
+        prompt: &str,
+        now: DateTime<Utc>,
+        recovery: bool,
+    ) -> Result<(), RuntimeError> {
         let prompt = bounded_prompt(prompt)?;
         let mut tx = self.transaction().await?;
-        let result=sqlx::query("INSERT INTO task_continuations(task_id,resource_key,delivery_id,lease_fence,revision,state,next_turn,completed_turns,consecutive_no_progress,next_prompt,started_at,heartbeat_at,last_progress_at,observed_output_bytes) SELECT ?,?,?,?,1,'ready',1,0,0,?,?,?,?,0 FROM execution_leases l WHERE l.resource_key=? AND l.task_id=? AND l.owner_token=? AND l.fence=? AND l.state='active' AND l.expires_at>?")
-            .bind(lease.task_id.to_string()).bind(lease.resource.to_string()).bind(delivery_id.to_string()).bind(to_i64(lease.fence)?).bind(prompt).bind(ts(now)).bind(ts(now)).bind(ts(now)).bind(lease.resource.to_string()).bind(lease.task_id.to_string()).bind(lease.owner.to_string()).bind(to_i64(lease.fence)?).bind(ts(now)).execute(&mut *tx).await?;
+        let lease_predicate = if recovery {
+            "l.state IN ('active','recovery_needed')"
+        } else {
+            "l.state='active' AND l.expires_at>?"
+        };
+        let sql = format!(
+            "INSERT INTO task_continuations(task_id,resource_key,delivery_id,lease_fence,revision,state,next_turn,completed_turns,consecutive_no_progress,next_prompt,started_at,heartbeat_at,last_progress_at,observed_output_bytes) SELECT ?,?,?,?,1,'ready',1,0,0,?,?,?,?,0 FROM execution_leases l WHERE l.resource_key=? AND l.task_id=? AND l.owner_token=? AND l.fence=? AND {}",
+            lease_predicate
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        query = query
+            .bind(lease.task_id.to_string())
+            .bind(lease.resource.to_string())
+            .bind(delivery_id.to_string())
+            .bind(to_i64(lease.fence)?)
+            .bind(prompt)
+            .bind(ts(now))
+            .bind(ts(now))
+            .bind(ts(now))
+            .bind(lease.resource.to_string())
+            .bind(lease.task_id.to_string())
+            .bind(lease.owner.to_string())
+            .bind(to_i64(lease.fence)?);
+        if !recovery {
+            query = query.bind(ts(now));
+        }
+        let result = query.execute(&mut *tx).await?;
         if result.rows_affected() == 1 {
             self.insert(&mut tx, "task_continuations", &lease.task_id.to_string())
                 .await?;
@@ -493,12 +530,25 @@ impl SqliteRuntimeStore {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn ensure_unstarted_continuation(
         &self,
         lease: &Lease,
         delivery: DeliveryId,
         prompt: &str,
         now: DateTime<Utc>,
+    ) -> Result<(), RuntimeError> {
+        self.ensure_unstarted_continuation_inner(lease, delivery, prompt, now, false)
+            .await
+    }
+
+    async fn ensure_unstarted_continuation_inner(
+        &self,
+        lease: &Lease,
+        delivery: DeliveryId,
+        prompt: &str,
+        now: DateTime<Utc>,
+        recovery: bool,
     ) -> Result<(), RuntimeError> {
         let prompt = bounded_prompt(prompt)?;
         let mut tx = self.transaction().await?;
@@ -509,9 +559,9 @@ impl SqliteRuntimeStore {
                 .await?;
         if !exists {
             tx.rollback().await?;
-            // Ordinary writer retains its exact active lease CAS. A concurrent creation
-            // fails closed; this is not an UPSERT or permission to overwrite a row.
-            return self.begin_continuation(lease, delivery, prompt, now).await;
+            return self
+                .begin_continuation_inner(lease, delivery, prompt, now, recovery)
+                .await;
         }
         for (table, key) in [
             ("execution_leases", lease.resource.to_string()),
@@ -524,10 +574,28 @@ impl SqliteRuntimeStore {
             )
             .await?;
         }
-        let matches: i64 = sqlx::query_scalar("SELECT count(*) FROM task_continuations c JOIN execution_leases l ON l.resource_key=c.resource_key AND l.task_id=c.task_id AND l.fence=c.lease_fence WHERE c.task_id=? AND c.resource_key=? AND c.delivery_id=? AND c.lease_fence=? AND c.runtime_generation=? AND c.runtime_generation_version=1 AND c.state='ready' AND c.revision=1 AND c.next_turn=1 AND c.completed_turns=0 AND c.consecutive_no_progress=0 AND c.observed_output_bytes=0 AND c.next_prompt=? AND c.started_at=c.heartbeat_at AND c.started_at=c.last_progress_at AND l.owner_token=? AND l.state='active' AND l.expires_at>? AND NOT EXISTS(SELECT 1 FROM continuation_response_receipts r WHERE r.task_id=c.task_id) AND NOT EXISTS(SELECT 1 FROM acp_output_sets o WHERE o.task_id=c.task_id)")
-            .bind(lease.task_id.to_string()).bind(lease.resource.to_string()).bind(delivery.to_string())
-            .bind(to_i64(lease.fence)?).bind(CONTINUATION_RUNTIME_GENERATION).bind(prompt)
-            .bind(lease.owner.to_string()).bind(ts(now)).fetch_one(&mut *tx).await?;
+        let lease_predicate = if recovery {
+            "l.state IN ('active','recovery_needed')"
+        } else {
+            "l.state='active' AND l.expires_at>?"
+        };
+        let sql = format!(
+            "SELECT count(*) FROM task_continuations c JOIN execution_leases l ON l.resource_key=c.resource_key AND l.task_id=c.task_id AND l.fence=c.lease_fence WHERE c.task_id=? AND c.resource_key=? AND c.delivery_id=? AND c.lease_fence=? AND c.runtime_generation=? AND c.runtime_generation_version=1 AND c.state='ready' AND c.revision=1 AND c.next_turn=1 AND c.completed_turns=0 AND c.consecutive_no_progress=0 AND c.observed_output_bytes=0 AND c.next_prompt=? AND c.started_at=c.heartbeat_at AND c.started_at=c.last_progress_at AND l.owner_token=? AND {} AND NOT EXISTS(SELECT 1 FROM continuation_response_receipts r WHERE r.task_id=c.task_id) AND NOT EXISTS(SELECT 1 FROM acp_output_sets o WHERE o.task_id=c.task_id)",
+            lease_predicate
+        );
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql));
+        query = query
+            .bind(lease.task_id.to_string())
+            .bind(lease.resource.to_string())
+            .bind(delivery.to_string())
+            .bind(to_i64(lease.fence)?)
+            .bind(CONTINUATION_RUNTIME_GENERATION)
+            .bind(prompt)
+            .bind(lease.owner.to_string());
+        if !recovery {
+            query = query.bind(ts(now));
+        }
+        let matches: i64 = query.fetch_one(&mut *tx).await?;
         if matches != 1 {
             return Err(RuntimeError::Fenced);
         }
@@ -577,6 +645,18 @@ impl SqliteRuntimeStore {
         generation: &str,
         now: DateTime<Utc>,
     ) -> Result<Continuation, RuntimeError> {
+        self.claim_turn_with_generation_inner(lease, revision, generation, now, false)
+            .await
+    }
+
+    async fn claim_turn_with_generation_inner(
+        &self,
+        lease: &Lease,
+        revision: u64,
+        generation: &str,
+        now: DateTime<Utc>,
+        recovery: bool,
+    ) -> Result<Continuation, RuntimeError> {
         let current: Option<String> =
             sqlx::query_scalar("SELECT runtime_generation FROM task_continuations WHERE task_id=?")
                 .bind(lease.task_id.to_string())
@@ -589,8 +669,28 @@ impl SqliteRuntimeStore {
         let mutation = self
             .prepare(&mut tx, "task_continuations", &lease.task_id.to_string())
             .await?;
-        let result = sqlx::query("UPDATE task_continuations SET state='in_flight',revision=revision+1,heartbeat_at=? WHERE task_id=? AND resource_key=? AND lease_fence=? AND revision=? AND runtime_generation=? AND state='ready' AND EXISTS (SELECT 1 FROM execution_leases l WHERE l.resource_key=task_continuations.resource_key AND l.task_id=task_continuations.task_id AND l.owner_token=? AND l.fence=task_continuations.lease_fence AND l.state='active' AND l.expires_at>?)")
-            .bind(ts(now)).bind(lease.task_id.to_string()).bind(lease.resource.to_string()).bind(to_i64(lease.fence)?).bind(to_i64(revision)?).bind(generation).bind(lease.owner.to_string()).bind(ts(now)).execute(&mut *tx).await?;
+        let lease_predicate = if recovery {
+            "l.state IN ('active','recovery_needed')"
+        } else {
+            "l.state='active' AND l.expires_at>?"
+        };
+        let sql = format!(
+            "UPDATE task_continuations SET state='in_flight',revision=revision+1,heartbeat_at=? WHERE task_id=? AND resource_key=? AND lease_fence=? AND revision=? AND runtime_generation=? AND state='ready' AND EXISTS (SELECT 1 FROM execution_leases l WHERE l.resource_key=task_continuations.resource_key AND l.task_id=task_continuations.task_id AND l.owner_token=? AND l.fence=task_continuations.lease_fence AND {})",
+            lease_predicate
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        query = query
+            .bind(ts(now))
+            .bind(lease.task_id.to_string())
+            .bind(lease.resource.to_string())
+            .bind(to_i64(lease.fence)?)
+            .bind(to_i64(revision)?)
+            .bind(generation)
+            .bind(lease.owner.to_string());
+        if !recovery {
+            query = query.bind(ts(now));
+        }
+        let result = query.execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             return Err(RuntimeError::Fenced);
         }
@@ -862,6 +962,31 @@ impl SqliteRuntimeStore {
         event: &crate::models::TaskEvent,
         now: DateTime<Utc>,
     ) -> Result<FinalizeResult, RuntimeError> {
+        self.finalize_terminal_inner(
+            lease,
+            revision,
+            generation,
+            state,
+            observed_bytes,
+            event,
+            now,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finalize_terminal_inner(
+        &self,
+        lease: &Lease,
+        revision: u64,
+        generation: &str,
+        state: ContinuationState,
+        observed_bytes: u64,
+        event: &crate::models::TaskEvent,
+        now: DateTime<Utc>,
+        recovery: bool,
+    ) -> Result<FinalizeResult, RuntimeError> {
         let current: Option<String> =
             sqlx::query_scalar("SELECT runtime_generation FROM task_continuations WHERE task_id=?")
                 .bind(lease.task_id.to_string())
@@ -885,8 +1010,30 @@ impl SqliteRuntimeStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(RuntimeError::Malformed)?;
-        let continuation=sqlx::query("UPDATE task_continuations SET state=?,revision=revision+1,completed_turns=completed_turns+1,heartbeat_at=?,observed_output_bytes=observed_output_bytes+? WHERE task_id=? AND resource_key=? AND lease_fence=? AND revision=? AND runtime_generation=? AND state='in_flight' AND EXISTS (SELECT 1 FROM execution_leases l WHERE l.resource_key=task_continuations.resource_key AND l.task_id=task_continuations.task_id AND l.owner_token=? AND l.fence=task_continuations.lease_fence AND l.state='active' AND l.expires_at>?)")
-            .bind(state.as_str()).bind(ts(now)).bind(to_i64(observed_bytes)?).bind(lease.task_id.to_string()).bind(lease.resource.to_string()).bind(to_i64(lease.fence)?).bind(to_i64(revision)?).bind(generation).bind(lease.owner.to_string()).bind(ts(now)).execute(&mut *tx).await?;
+        let lease_predicate = if recovery {
+            "l.state IN ('active','recovery_needed')"
+        } else {
+            "l.state='active' AND l.expires_at>?"
+        };
+        let sql = format!(
+            "UPDATE task_continuations SET state=?,revision=revision+1,completed_turns=completed_turns+1,heartbeat_at=?,observed_output_bytes=observed_output_bytes+? WHERE task_id=? AND resource_key=? AND lease_fence=? AND revision=? AND runtime_generation=? AND state='in_flight' AND EXISTS (SELECT 1 FROM execution_leases l WHERE l.resource_key=task_continuations.resource_key AND l.task_id=task_continuations.task_id AND l.owner_token=? AND l.fence=task_continuations.lease_fence AND {})",
+            lease_predicate
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        query = query
+            .bind(state.as_str())
+            .bind(ts(now))
+            .bind(to_i64(observed_bytes)?)
+            .bind(lease.task_id.to_string())
+            .bind(lease.resource.to_string())
+            .bind(to_i64(lease.fence)?)
+            .bind(to_i64(revision)?)
+            .bind(generation)
+            .bind(lease.owner.to_string());
+        if !recovery {
+            query = query.bind(ts(now));
+        }
+        let continuation = query.execute(&mut *tx).await?;
         if continuation.rows_affected() != 1 {
             return Ok(FinalizeResult::Fenced);
         }
@@ -948,6 +1095,18 @@ impl SqliteRuntimeStore {
             _ => return Err(RuntimeError::Malformed),
         };
         let now_text = ts(now);
+        let lease_mode = if recovery {
+            crate::terminal_closure::LeaseMode::RecoveryNeeded {
+                owner: &lease.owner.to_string(),
+                fence: to_i64(lease.fence)?,
+            }
+        } else {
+            crate::terminal_closure::LeaseMode::LiveActive {
+                owner: &lease.owner.to_string(),
+                fence: to_i64(lease.fence)?,
+                now: &now_text,
+            }
+        };
         crate::terminal_closure::apply_scoped(
             &mut tx,
             crate::terminal_closure::ClosureContext {
@@ -960,11 +1119,7 @@ impl SqliteRuntimeStore {
                 task_version: crate::terminal_closure::TaskVersionMode::LiveAlreadyAdvanced,
                 disposition_reason: None,
             },
-            crate::terminal_closure::LeaseMode::LiveActive {
-                owner: &lease.owner.to_string(),
-                fence: to_i64(lease.fence)?,
-                now: &now_text,
-            },
+            lease_mode,
             self.recovery.as_ref(),
         )
         .await
@@ -2266,23 +2421,46 @@ async fn finish_failed_setup_store(
     prompt: &str,
     event: &TaskEvent,
 ) -> Result<(), DispatchError> {
+    let now = clock.now();
+    let recovery = now >= lease.expires_at;
+    if recovery {
+        // Transition the expired lease to recovery_needed so the
+        // continuation/terminal CAS can match it.  This is the
+        // post-ACK convergence path: the child is already reaped,
+        // the prompt was never sent, and the lease is no longer live.
+        if let Err(error) = store
+            .release(lease, ReleaseDisposition::RecoveryNeeded, now)
+            .await
+        {
+            tracing::error!(
+                task_id = %lease.task_id,
+                stage = "failed-setup-convergence",
+                fence = lease.fence,
+                category = "lease-transition",
+                error = %error,
+                "could not transition expired lease to recovery_needed before terminal closure"
+            );
+            return Err(DispatchError::RecoveryNeeded);
+        }
+    }
     store
-        .ensure_unstarted_continuation(lease, delivery_id, prompt, clock.now())
+        .ensure_unstarted_continuation_inner(lease, delivery_id, prompt, now, recovery)
         .await
         .map_err(LeasedAcpDispatcher::execution_error)?;
     let state = store
-        .claim_turn_with_generation(lease, 1, CONTINUATION_RUNTIME_GENERATION, clock.now())
+        .claim_turn_with_generation_inner(lease, 1, CONTINUATION_RUNTIME_GENERATION, now, recovery)
         .await
         .map_err(LeasedAcpDispatcher::execution_error)?;
     let result = store
-        .finalize_terminal(
+        .finalize_terminal_inner(
             lease,
             state.revision,
             &state.runtime_generation,
             ContinuationState::Terminal,
             0,
             event,
-            clock.now(),
+            now,
+            recovery,
         )
         .await
         .map_err(LeasedAcpDispatcher::execution_error)?;

@@ -1418,6 +1418,100 @@ async fn f6_preserved_execute_refusal_contract() {
     pool.close().await;
 }
 
+#[tokio::test]
+async fn r141_expired_lease_recovery_path_terminalizes() {
+    let (root, pool) = mechanism_diagnostic_fixture().await;
+    let endpoint = derive_endpoint_id("worker");
+    let (task, delivery) = insert_production_task(&pool, endpoint, "r141 recovery", false).await;
+    let target = production_target(root.path(), &mock_backend().to_string_lossy(), &["happy"]);
+    let request = test_request(&task, &target, delivery);
+    let timer = Arc::new(ControlledTimer::default());
+
+    // Build a dispatcher with a 1ms lease TTL so the lease expires during setup.
+    let scope = RecoveryScope::new(
+        bootstrap_nonadmin(&pool, true).await.unwrap(),
+        EffectDomain::Local,
+        None,
+    );
+    let dispatcher = AcpDispatcher::builder()
+        .cwd(root.path())
+        .sessions(SqliteSessionStore::new_scoped(
+            pool.clone(),
+            Some(scope.clone()),
+        ))
+        .repository(Arc::new(SqliteRepository::with_recovery(
+            pool.clone(),
+            scope.clone(),
+        )))
+        .reliability(ReliabilityStore::with_recovery(pool.clone(), scope.clone()))
+        .build()
+        .unwrap();
+    let leased = LeasedAcpDispatcher::new(
+        dispatcher,
+        SqliteRuntimeStore::new_scoped(pool.clone(), Some(scope)),
+        WorkspaceId::from_canonical_path(root.path()).unwrap(),
+        ContinuationPolicy {
+            max_turns: 2,
+            max_wall_time: Duration::from_secs(30),
+            max_inactivity: Duration::from_secs(30),
+            max_consecutive_no_progress: 2,
+            max_observed_output_bytes: 4096,
+            lease_ttl: Duration::from_millis(1),
+        },
+        Arc::new(SystemRuntimeClock),
+        timer,
+        Arc::new(RuntimeMetrics::default()),
+    );
+
+    // Deliver should fail because the lease expires during setup.
+    assert!(matches!(
+        leased.deliver(request.clone()).await,
+        Err(DispatchError::RecoveryNeeded)
+    ));
+
+    // The lease should be parked in pending (preserved=false because the
+    // failure happened during deliver_with_renewal, not during continuation setup).
+    assert!(leased.pending.lock().unwrap().contains_key(&task.task_id));
+
+    // finalize_delivery_failure should succeed via the recovery path
+    // because the lease is expired (now >= lease.expires_at).
+    let event = TaskEvent {
+        id: EventId::generate(),
+        task_id: task.task_id,
+        seq: 3,
+        status: TaskStatus::Failed,
+        timestamp: Utc::now(),
+        payload: TaskEventPayload::Failed {
+            error: "lease_expired_during_setup".into(),
+        },
+    };
+    assert!(
+        leased
+            .finalize_delivery_failure(request.clone(), event)
+            .await
+            .is_ok(),
+        "finalize_delivery_failure should succeed via recovery path for expired lease"
+    );
+
+    // Verify the task is terminalized.
+    let (lease_state, continuations, receipts, events, admission, disposition) =
+        production_snapshot(&pool, task.task_id, delivery).await;
+    assert_eq!(lease_state, "released", "lease should be released");
+    assert_eq!(continuations, 1, "continuation should exist");
+    assert_eq!(receipts, 1, "one receipt for terminal closure");
+    assert!(events >= 1, "at least one event should be recorded");
+    assert_eq!(admission, "terminal", "admission should be terminal");
+    assert_eq!(disposition, "terminal", "disposition should be terminal");
+
+    // Verify the lease is released and the resource is available for new work.
+    // The lease state should be 'released' (checked above via production_snapshot).
+    // The 'released' state means the resource is available for a new lease to be
+    // acquired (the acquire method will reassign it with a new fence).
+
+    leased.shutdown().await;
+    pool.close().await;
+}
+
 #[path = "writer_rollback_tests.rs"]
 mod writer_rollback_tests;
 

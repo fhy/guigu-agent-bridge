@@ -33,6 +33,10 @@ pub(crate) enum LeaseMode<'a> {
         fence: i64,
         expires_at: &'a str,
     },
+    /// Post-ACK convergence: the lease was already transitioned to
+    /// `recovery_needed` by the live failure path.  No expiry predicate
+    /// applies because the lease is no longer live.
+    RecoveryNeeded { owner: &'a str, fence: i64 },
 }
 
 #[derive(Clone, Copy)]
@@ -219,6 +223,8 @@ pub(crate) async fn apply_scoped(
             .bind(now).bind(now).bind(context.resource_key).bind(context.task_id).bind(owner).bind(fence).bind(now).execute(&mut *c).await?,
         LeaseMode::OfflineRecoveryNeeded { owner, fence, expires_at } => sqlx::query("UPDATE execution_leases SET state='released',heartbeat_at=? WHERE resource_key=? AND task_id=? AND owner_token=? AND fence=? AND state='recovery_needed' AND expires_at=?")
             .bind(context.now).bind(context.resource_key).bind(context.task_id).bind(owner).bind(fence).bind(expires_at).execute(&mut *c).await?,
+        LeaseMode::RecoveryNeeded { owner, fence } => sqlx::query("UPDATE execution_leases SET state='released',heartbeat_at=? WHERE resource_key=? AND task_id=? AND owner_token=? AND fence=? AND state='recovery_needed'")
+            .bind(context.now).bind(context.resource_key).bind(context.task_id).bind(owner).bind(fence).execute(&mut *c).await?,
     };
     if lease.rows_affected() != 1 {
         return Err(ClosureError::Fenced);
