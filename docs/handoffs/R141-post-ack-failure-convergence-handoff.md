@@ -16,7 +16,7 @@ task/r129-mainline-integration
 15e4f93080c282fc0ddea84496b429bf8c45e5f5 (published v0.2.29)
 
 ## Latest Commit
-(see commit below)
+f05dbf7618edc22ea7e53b7c70af3dd540102766
 
 ## Changed Files
 1. `src/terminal_closure.rs` - Added `LeaseMode::RecoveryNeeded` variant and SQL handler
