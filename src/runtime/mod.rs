@@ -1709,6 +1709,7 @@ pub struct LeasedAcpDispatcher {
         Arc<Mutex<std::collections::HashMap<TaskId, tokio::sync::mpsc::Sender<SupervisorCommand>>>>,
     reap_results: Arc<Mutex<VecDeque<bool>>>,
     renewal_fault: Arc<AtomicBool>,
+    continuation_fault: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1797,6 +1798,7 @@ impl LeasedAcpDispatcher {
             active: Arc::new(Mutex::new(std::collections::HashMap::new())),
             reap_results: Arc::new(Mutex::new(VecDeque::new())),
             renewal_fault: Arc::new(AtomicBool::new(false)),
+            continuation_fault: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1811,6 +1813,11 @@ impl LeasedAcpDispatcher {
     #[cfg(test)]
     pub(crate) fn arm_test_renewal_fault(&self) {
         self.renewal_fault.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_test_continuation_fault(&self) {
+        self.continuation_fault.store(true, Ordering::SeqCst);
     }
 
     async fn shutdown_reaped(&self) -> bool {
@@ -2554,16 +2561,22 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                     );
                 return Err(error);
             }
-            if let Err(error) = self
-                .store
-                .begin_continuation(
-                    &lease,
-                    request.delivery_id,
-                    &request.task.text,
-                    self.clock.now(),
-                )
-                .await
-            {
+            let continuation_error = if self.continuation_fault.swap(false, Ordering::SeqCst) {
+                Some(RuntimeError::Storage(StorageError::Query(
+                    sqlx::Error::Protocol("test-continuation-write-fault".into()),
+                )))
+            } else {
+                self.store
+                    .begin_continuation(
+                        &lease,
+                        request.delivery_id,
+                        &request.task.text,
+                        self.clock.now(),
+                    )
+                    .await
+                    .err()
+            };
+            if let Some(error) = continuation_error {
                 tracing::error!(task_id = %request.task.task_id, delivery_id = %request.delivery_id, stage = "continuation-setup", fence = lease.fence, lease_expired = self.clock.now() >= lease.expires_at, acknowledged = true, "continuation setup failed before any task prompt; preserving recovery state");
                 let _ = self.dispatcher.shutdown_reaped().await;
                 self.pending

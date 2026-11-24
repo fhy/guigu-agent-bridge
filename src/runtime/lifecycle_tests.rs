@@ -1512,6 +1512,551 @@ async fn r141_expired_lease_recovery_path_terminalizes() {
     pool.close().await;
 }
 
+#[tokio::test]
+async fn r141_negative_ownership_fence_isolation() {
+    let (root, pool) = mechanism_diagnostic_fixture().await;
+    let endpoint = derive_endpoint_id("worker");
+    let (task, delivery) = insert_production_task(&pool, endpoint, "r141 fence", false).await;
+    let target = production_target(root.path(), &mock_backend().to_string_lossy(), &["happy"]);
+    let request = test_request(&task, &target, delivery);
+    let timer = Arc::new(ControlledTimer::default());
+
+    // Build a dispatcher with 1ms TTL to force expiry.
+    let scope = RecoveryScope::new(
+        bootstrap_nonadmin(&pool, true).await.unwrap(),
+        EffectDomain::Local,
+        None,
+    );
+    let dispatcher = AcpDispatcher::builder()
+        .cwd(root.path())
+        .sessions(SqliteSessionStore::new_scoped(
+            pool.clone(),
+            Some(scope.clone()),
+        ))
+        .repository(Arc::new(SqliteRepository::with_recovery(
+            pool.clone(),
+            scope.clone(),
+        )))
+        .reliability(ReliabilityStore::with_recovery(pool.clone(), scope.clone()))
+        .build()
+        .unwrap();
+    let short_lease = LeasedAcpDispatcher::new(
+        dispatcher,
+        SqliteRuntimeStore::new_scoped(pool.clone(), Some(scope)),
+        WorkspaceId::from_canonical_path(root.path()).unwrap(),
+        ContinuationPolicy {
+            max_turns: 2,
+            max_wall_time: Duration::from_secs(30),
+            max_inactivity: Duration::from_secs(30),
+            max_consecutive_no_progress: 2,
+            max_observed_output_bytes: 4096,
+            lease_ttl: Duration::from_millis(1),
+        },
+        Arc::new(SystemRuntimeClock),
+        timer,
+        Arc::new(RuntimeMetrics::default()),
+    );
+
+    // Deliver fails (lease expires), finalize via recovery path.
+    assert!(matches!(
+        short_lease.deliver(request.clone()).await,
+        Err(DispatchError::RecoveryNeeded)
+    ));
+    let event = TaskEvent {
+        id: EventId::generate(),
+        task_id: task.task_id,
+        seq: 3,
+        status: TaskStatus::Failed,
+        timestamp: Utc::now(),
+        payload: TaskEventPayload::Failed {
+            error: "fence_test".into(),
+        },
+    };
+    assert!(
+        short_lease
+            .finalize_delivery_failure(request.clone(), event)
+            .await
+            .is_ok()
+    );
+
+    // Use a different endpoint to avoid recovery eligibility on the first resource.
+    let endpoint2 = derive_endpoint_id("worker2");
+    let resource = ExecutionResourceKey::new(
+        endpoint2,
+        WorkspaceId::from_canonical_path(root.path()).unwrap(),
+    );
+    let new_task_id = TaskId::generate();
+    let owner = Uuid::now_v7();
+    let now = short_lease.clock.now();
+    let expires = now + Duration::from_secs(30);
+    sqlx::query("INSERT INTO agents(endpoint_id,agent_id,transport,enabled,capabilities_json) VALUES(?,'fence-worker','acp',1,'[]')")
+        .bind(endpoint2.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT OR IGNORE INTO conversations(conversation_id,participants_json) VALUES('lifecycle-local','[]')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tasks(task_id,root_task_id,parent_task_id,from_agent,to_agent,conversation_id,reply_to,text,priority,depth,hops,deadline,version) VALUES(?,?,?,?,?,?,NULL,?,5,0,0,NULL,0)")
+        .bind(new_task_id.to_string())
+        .bind(new_task_id.to_string())
+        .bind(new_task_id.to_string())
+        .bind(endpoint2.to_string())
+        .bind(endpoint2.to_string())
+        .bind("lifecycle-local")
+        .bind("fence test")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO task_admissions(task_id,state,revision,render_version,created_at,updated_at) VALUES(?,'enqueued',0,'v1','now','now')")
+        .bind(new_task_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Insert lease with fence=2 (deliberately mismatched with continuation fence=1).
+    sqlx::query("INSERT INTO execution_leases(resource_key,task_id,owner_token,fence,state,acquired_at,heartbeat_at,expires_at) VALUES(?,?,?,2,'active',?,?,?)")
+        .bind(resource.to_string())
+        .bind(new_task_id.to_string())
+        .bind(owner.to_string())
+        .bind(ts(now))
+        .bind(ts(now))
+        .bind(ts(expires))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Directly insert a delivery and continuation for the new task (fence=1).
+    let delivery2 = DeliveryId::generate();
+    sqlx::query("INSERT INTO deliveries(delivery_id,task_id,attempt,target_endpoint_id,dispatched_at) VALUES(?,?,1,?,?)")
+        .bind(delivery2.to_string())
+        .bind(new_task_id.to_string())
+        .bind(endpoint2.to_string())
+        .bind(ts(now))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO task_continuations(task_id,resource_key,delivery_id,lease_fence,revision,state,next_turn,completed_turns,consecutive_no_progress,next_prompt,started_at,heartbeat_at,last_progress_at,observed_output_bytes) VALUES(?,?,?,?,1,'in_flight',1,0,0,'test',?,?,?,0)")
+        .bind(new_task_id.to_string())
+        .bind(resource.to_string())
+        .bind(delivery2.to_string())
+        .bind(1i64)
+        .bind(ts(now))
+        .bind(ts(now))
+        .bind(ts(now))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Test fence isolation at the SQL level: the relaxed predicate
+    // `l.state IN ('active','recovery_needed')` must still require exact
+    // owner_token and fence match.
+    let sql = "UPDATE task_continuations SET state='terminal',revision=revision+1,completed_turns=completed_turns+1,heartbeat_at=? WHERE task_id=? AND resource_key=? AND lease_fence=? AND revision=? AND runtime_generation=? AND state='in_flight' AND EXISTS (SELECT 1 FROM execution_leases l WHERE l.resource_key=task_continuations.resource_key AND l.task_id=task_continuations.task_id AND l.owner_token=? AND l.fence=task_continuations.lease_fence AND l.state IN ('active','recovery_needed'))";
+
+    // Wrong fence: lease fence=2 != continuation fence=1, correct owner.
+    let wrong_fence_result = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ts(now))
+        .bind(new_task_id.to_string())
+        .bind(resource.to_string())
+        .bind(1i64)
+        .bind(1i64)
+        .bind(CONTINUATION_RUNTIME_GENERATION)
+        .bind(owner.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        wrong_fence_result.rows_affected(),
+        0,
+        "wrong fence must not finalize"
+    );
+
+    // Align the lease fence to the continuation fence.
+    sqlx::query(
+        "UPDATE execution_leases SET fence=1 WHERE resource_key=? AND task_id=? AND owner_token=?",
+    )
+    .bind(resource.to_string())
+    .bind(new_task_id.to_string())
+    .bind(owner.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Stale owner (wrong owner_token) must not match.
+    let stale_owner = Uuid::now_v7();
+    let stale_result = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ts(now))
+        .bind(new_task_id.to_string())
+        .bind(resource.to_string())
+        .bind(1i64)
+        .bind(1i64)
+        .bind(CONTINUATION_RUNTIME_GENERATION)
+        .bind(stale_owner.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_result.rows_affected(),
+        0,
+        "stale owner must not finalize"
+    );
+
+    // Correct owner/fence CAN match.
+    let correct_result = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ts(now))
+        .bind(new_task_id.to_string())
+        .bind(resource.to_string())
+        .bind(1i64)
+        .bind(1i64)
+        .bind(CONTINUATION_RUNTIME_GENERATION)
+        .bind(owner.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        correct_result.rows_affected(),
+        1,
+        "correct owner/fence must finalize"
+    );
+
+    short_lease.shutdown().await;
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn r141_restart_new_work_after_recovery() {
+    let (root, pool) = mechanism_diagnostic_fixture().await;
+    let endpoint = derive_endpoint_id("worker");
+    let (task, delivery) = insert_production_task(&pool, endpoint, "r141 restart", false).await;
+    let target = production_target(root.path(), &mock_backend().to_string_lossy(), &["happy"]);
+    let request = test_request(&task, &target, delivery);
+    let timer = Arc::new(ControlledTimer::default());
+
+    // Build a dispatcher with 1ms TTL to force expiry.
+    let scope = RecoveryScope::new(
+        bootstrap_nonadmin(&pool, true).await.unwrap(),
+        EffectDomain::Local,
+        None,
+    );
+    let dispatcher = AcpDispatcher::builder()
+        .cwd(root.path())
+        .sessions(SqliteSessionStore::new_scoped(
+            pool.clone(),
+            Some(scope.clone()),
+        ))
+        .repository(Arc::new(SqliteRepository::with_recovery(
+            pool.clone(),
+            scope.clone(),
+        )))
+        .reliability(ReliabilityStore::with_recovery(pool.clone(), scope.clone()))
+        .build()
+        .unwrap();
+    let leased = LeasedAcpDispatcher::new(
+        dispatcher,
+        SqliteRuntimeStore::new_scoped(pool.clone(), Some(scope)),
+        WorkspaceId::from_canonical_path(root.path()).unwrap(),
+        ContinuationPolicy {
+            max_turns: 2,
+            max_wall_time: Duration::from_secs(30),
+            max_inactivity: Duration::from_secs(30),
+            max_consecutive_no_progress: 2,
+            max_observed_output_bytes: 4096,
+            lease_ttl: Duration::from_millis(1),
+        },
+        Arc::new(SystemRuntimeClock),
+        timer.clone(),
+        Arc::new(RuntimeMetrics::default()),
+    );
+
+    // Deliver fails (lease expires), finalize via recovery path.
+    assert!(matches!(
+        leased.deliver(request.clone()).await,
+        Err(DispatchError::RecoveryNeeded)
+    ));
+    let event = TaskEvent {
+        id: EventId::generate(),
+        task_id: task.task_id,
+        seq: 3,
+        status: TaskStatus::Failed,
+        timestamp: Utc::now(),
+        payload: TaskEventPayload::Failed {
+            error: "restart_test".into(),
+        },
+    };
+    assert!(
+        leased
+            .finalize_delivery_failure(request.clone(), event)
+            .await
+            .is_ok()
+    );
+    leased.shutdown().await;
+
+    // Simulate restart: close the pool and reopen it.
+    pool.close().await;
+    let reopened = crate::storage::connect(root.path().join("state.db"))
+        .await
+        .unwrap();
+    crate::storage::migrate(&reopened).await.unwrap();
+
+    // Verify the original task is terminalized.
+    let (lease_state, _continuations, _receipts, _events, admission, disposition) =
+        production_snapshot(&reopened, task.task_id, delivery).await;
+    assert_eq!(lease_state, "released");
+    assert_eq!(admission, "terminal");
+    assert_eq!(disposition, "terminal");
+
+    // Now dispatch a new task on the same resource.
+    let scope2 = RecoveryScope::new(
+        bootstrap_nonadmin(&reopened, true).await.unwrap(),
+        EffectDomain::Local,
+        None,
+    );
+    let dispatcher2 = AcpDispatcher::builder()
+        .cwd(root.path())
+        .sessions(SqliteSessionStore::new_scoped(
+            reopened.clone(),
+            Some(scope2.clone()),
+        ))
+        .repository(Arc::new(SqliteRepository::with_recovery(
+            reopened.clone(),
+            scope2.clone(),
+        )))
+        .reliability(ReliabilityStore::with_recovery(
+            reopened.clone(),
+            scope2.clone(),
+        ))
+        .build()
+        .unwrap();
+    let leased2 = LeasedAcpDispatcher::new(
+        dispatcher2,
+        SqliteRuntimeStore::new_scoped(reopened.clone(), Some(scope2)),
+        WorkspaceId::from_canonical_path(root.path()).unwrap(),
+        ContinuationPolicy {
+            max_turns: 2,
+            max_wall_time: Duration::from_secs(30),
+            max_inactivity: Duration::from_secs(30),
+            max_consecutive_no_progress: 2,
+            max_observed_output_bytes: 4096,
+            lease_ttl: Duration::from_secs(30),
+        },
+        Arc::new(SystemRuntimeClock),
+        timer,
+        Arc::new(RuntimeMetrics::default()),
+    );
+
+    // Insert a new task for the new delivery (agent and conversation already exist).
+    let scope2b = RecoveryScope::new(
+        bootstrap_nonadmin(&reopened, true).await.unwrap(),
+        EffectDomain::Local,
+        None,
+    );
+    let task2_id = TaskId::generate();
+    let delivery2 = DeliveryId::generate();
+    let mut tx2 = writer::begin(&reopened, Some(&scope2b)).await.unwrap();
+    sqlx::query("INSERT INTO tasks(task_id,root_task_id,from_agent,to_agent,conversation_id,text,priority,depth,hops,version) VALUES(?,?,?,?,?,?,5,0,0,0)")
+        .bind(task2_id.to_string())
+        .bind(task2_id.to_string())
+        .bind(endpoint.to_string())
+        .bind(endpoint.to_string())
+        .bind(task.conversation_id.to_string())
+        .bind("r141 new after restart")
+        .execute(&mut *tx2)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO task_admissions(task_id,state,revision,render_version,created_at,updated_at) VALUES(?,'enqueued',0,'v1','now','now')")
+        .bind(task2_id.to_string())
+        .execute(&mut *tx2)
+        .await
+        .unwrap();
+    for (table, key) in [
+        ("tasks", task2_id.to_string()),
+        ("task_admissions", task2_id.to_string()),
+    ] {
+        writer::inserted(
+            &mut tx2,
+            Some(&scope2b),
+            &writer::text_identity(table, &key).unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    tx2.commit().await.unwrap();
+    let task2 = AgentTask {
+        task_id: task2_id,
+        root_task_id: task2_id,
+        parent_task_id: None,
+        from_agent: endpoint,
+        to_agent: endpoint,
+        conversation_id: task.conversation_id,
+        reply_to: None,
+        text: "r141 new after restart".into(),
+        priority: Priority::DEFAULT,
+        depth: 0,
+        hops: 0,
+        deadline: None,
+        version: 0,
+    };
+    let target2 = production_target(root.path(), &mock_backend().to_string_lossy(), &["happy"]);
+    let request2 = test_request(&task2, &target2, delivery2);
+
+    // The new task should be able to acquire the lease and deliver successfully.
+    let result = leased2.deliver(request2).await;
+    assert!(
+        result.is_ok(),
+        "new task should succeed after restart; got {:?}",
+        result
+    );
+
+    leased2.shutdown().await;
+    reopened.close().await;
+}
+
+#[tokio::test]
+async fn r141_continuation_write_failure_preserves_ack() {
+    let (root, pool) = mechanism_diagnostic_fixture().await;
+    let endpoint = derive_endpoint_id("worker");
+    let (task, delivery) = insert_production_task(&pool, endpoint, "r141 cont-fault", false).await;
+    let target = production_target(root.path(), &mock_backend().to_string_lossy(), &["happy"]);
+    let request = test_request(&task, &target, delivery);
+    let timer = Arc::new(ControlledTimer::default());
+    let (_dispatcher_root, leased) = build_production_leased(&pool, root.path(), timer).await;
+
+    // Arm the continuation write fault so begin_continuation fails after ACK.
+    leased.arm_test_continuation_fault();
+    leased.queue_test_reap_results([true]);
+
+    let result = leased.deliver(request.clone()).await;
+    assert!(
+        result.is_err(),
+        "delivery should fail on continuation write fault"
+    );
+
+    // Verify ACK is preserved and no continuation row exists (write failed).
+    let (ack, cont_count): (bool, i64) = sqlx::query_as(
+        "SELECT (SELECT acknowledged_at IS NOT NULL FROM deliveries WHERE delivery_id=? AND task_id=?), (SELECT count(*) FROM task_continuations WHERE task_id=?)",
+    )
+    .bind(delivery.to_string())
+    .bind(task.task_id.to_string())
+    .bind(task.task_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        ack,
+        "ACK must be preserved after continuation write failure"
+    );
+    assert_eq!(
+        cont_count, 0,
+        "no continuation row should exist after write failure"
+    );
+
+    // Finalize the failure via supported closure.
+    let event = TaskEvent {
+        id: EventId::generate(),
+        task_id: task.task_id,
+        seq: 3,
+        status: TaskStatus::Failed,
+        timestamp: Utc::now(),
+        payload: TaskEventPayload::Failed {
+            error: "continuation_write_fault".into(),
+        },
+    };
+    assert!(
+        leased
+            .finalize_delivery_failure(request.clone(), event)
+            .await
+            .is_ok(),
+        "supported closure must succeed after fault removal"
+    );
+
+    // Verify task is terminalized and no replay.
+    let (lease_state, _conts, _receipts, _events, admission, disposition) =
+        production_snapshot(&pool, task.task_id, delivery).await;
+    assert_eq!(
+        lease_state, "released",
+        "lease should be released after closure"
+    );
+    assert_eq!(admission, "terminal", "admission should be terminal");
+    assert_eq!(disposition, "terminal", "disposition should be terminal");
+
+    leased.shutdown().await;
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn r141_no_replay_after_failure_and_restart() {
+    let (root, pool) = mechanism_diagnostic_fixture().await;
+    let endpoint = derive_endpoint_id("worker");
+    let (task, delivery) = insert_production_task(&pool, endpoint, "r141 no-replay", false).await;
+    let target = production_target(root.path(), &mock_backend().to_string_lossy(), &["happy"]);
+    let request = test_request(&task, &target, delivery);
+    let timer = Arc::new(ControlledTimer::default());
+    let (_dispatcher_root, leased) = build_production_leased(&pool, root.path(), timer).await;
+
+    // Arm the continuation write fault so the delivery fails after ACK.
+    leased.arm_test_continuation_fault();
+    leased.queue_test_reap_results([true]);
+    assert!(leased.deliver(request.clone()).await.is_err());
+
+    // Finalize the failure.
+    let event = TaskEvent {
+        id: EventId::generate(),
+        task_id: task.task_id,
+        seq: 3,
+        status: TaskStatus::Failed,
+        timestamp: Utc::now(),
+        payload: TaskEventPayload::Failed {
+            error: "no_replay_test".into(),
+        },
+    };
+    assert!(
+        leased
+            .finalize_delivery_failure(request.clone(), event)
+            .await
+            .is_ok()
+    );
+    leased.shutdown().await;
+
+    // Simulate restart: close and reopen the pool.
+    pool.close().await;
+    let reopened = crate::storage::connect(root.path().join("state.db"))
+        .await
+        .unwrap();
+    crate::storage::migrate(&reopened).await.unwrap();
+
+    // Verify the original task is terminalized.
+    let (lease_state, _conts, _receipts, _events, admission, disposition) =
+        production_snapshot(&reopened, task.task_id, delivery).await;
+    assert_eq!(lease_state, "released");
+    assert_eq!(admission, "terminal");
+    assert_eq!(disposition, "terminal");
+
+    // Verify no duplicate delivery exists (no replay).
+    let delivery_count: i64 = sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE task_id=?")
+        .bind(task.task_id.to_string())
+        .fetch_one(&reopened)
+        .await
+        .unwrap();
+    assert_eq!(
+        delivery_count, 1,
+        "no duplicate delivery after restart (no replay)"
+    );
+
+    // Verify the task is not re-dispatched: admission is terminal.
+    let admission_state: String =
+        sqlx::query_scalar("SELECT state FROM task_admissions WHERE task_id=?")
+            .bind(task.task_id.to_string())
+            .fetch_one(&reopened)
+            .await
+            .unwrap();
+    assert_eq!(
+        admission_state, "terminal",
+        "admission must remain terminal (no re-dispatch)"
+    );
+
+    reopened.close().await;
+}
+
 #[path = "writer_rollback_tests.rs"]
 mod writer_rollback_tests;
 
