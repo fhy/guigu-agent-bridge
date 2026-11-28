@@ -482,25 +482,6 @@ async fn r141_post_ack_sql_fault_restart_new_task_completes_no_replay() {
     }
 }
 
-/// Wait until the mock server has recorded at least one reply for `event_id`.
-async fn wait_reply(server: &MockServer, event_id: &str) {
-    tokio::time::timeout(Duration::from_secs(120), async {
-        loop {
-            let r = replies(server).await;
-            let n = r
-                .iter()
-                .filter(|(_, v)| v["m.relates_to"]["m.in_reply_to"]["event_id"] == event_id)
-                .count();
-            if n >= 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("a reply for the task");
-}
-
 /// G3: the ordinary leased ACP path commits each acknowledgement together with
 /// its own immutable `acp-attempt-identity-v1` descriptor. Two successive tasks
 /// on one conversation each get a distinct identity, with no queue row and no
@@ -513,21 +494,24 @@ async fn r141_g3_ordinary_leased_ack_identity_two_tasks_same_session() {
     let runtime = start(&f, &server).await;
     let pool = runtime.test_storage_pool();
 
-    // Task one.
+    // Task one. Prove the successful terminal state and the successful reply
+    // separately; a bare reply is not success.
     *stream.0.lock().unwrap() = (
         "D".into(),
         vec![event("$g3-task-one", "complete a test task")],
     );
     watermark(&pool, "D").await;
-    wait_reply(&server, "$g3-task-one").await;
+    completed(&pool, 1).await;
+    successful_reply(&server, "$g3-task-one").await;
 
-    // Task two, same conversation.
+    // Task two, same conversation. Same separate success proof.
     *stream.0.lock().unwrap() = (
         "E".into(),
         vec![event("$g3-task-two", "complete another test task")],
     );
     watermark(&pool, "E").await;
-    wait_reply(&server, "$g3-task-two").await;
+    completed(&pool, 2).await;
+    successful_reply(&server, "$g3-task-two").await;
 
     // Both acknowledgements carry their own immutable identity. The disposition
     // transitions to `terminal` once the turn completes, but the identity is
@@ -576,6 +560,20 @@ async fn r141_g3_ordinary_leased_ack_identity_two_tasks_same_session() {
         identity_one["session_digest"]
             .as_str()
             .is_some_and(|s| s.len() == 64)
+    );
+    // Both tasks reuse the same session and the same retained child process,
+    // under the same runtime instance.
+    assert_eq!(
+        identity_one["session_digest"], identity_two["session_digest"],
+        "both tasks reuse the same session"
+    );
+    assert_eq!(
+        identity_one["child_pid"], identity_two["child_pid"],
+        "both tasks reuse the same retained child"
+    );
+    assert_eq!(
+        identity_one["runtime_instance"], identity_two["runtime_instance"],
+        "both tasks run under the same runtime instance"
     );
 
     // The ordinary path writes no queue row and no session_owner_bindings row.
@@ -632,37 +630,6 @@ fn g3_identity(
     )
 }
 
-/// Insert one delivery's worth of durable rows for the writer tests. `now` is
-/// the same instant the writer will use, so `dispatched_at <= acknowledged_at`
-/// and the lease is unexpired at the writer's clock.
-#[allow(clippy::too_many_arguments)]
-async fn g3_setup_delivery(
-    pool: &sqlx::SqlitePool,
-    task_id: &str,
-    delivery_id: &str,
-    endpoint: &str,
-    runtime_instance: &str,
-    resource: &str,
-    lease_owner: &str,
-    lease_fence: i64,
-    now: &str,
-) {
-    let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO tasks(task_id,root_task_id,from_agent,to_agent,conversation_id,text,priority,depth,hops,version) VALUES(?,?,'from','to','conversation','fixture',1,0,0,0)")
-        .bind(task_id).bind(task_id).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO task_admissions(task_id,state,revision,runtime_instance,created_at,updated_at) VALUES(?,'running',1,?,?,?)")
-        .bind(task_id).bind(runtime_instance).bind(now).bind(now).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO deliveries(delivery_id,task_id,attempt,target_endpoint_id,dispatched_at,acknowledged_at) VALUES(?,?,1,?,?,NULL)")
-        .bind(delivery_id).bind(task_id).bind(endpoint).bind(now).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO delivery_dispositions(delivery_id,task_id,attempt,state) VALUES(?,?,1,'prepared')")
-        .bind(delivery_id).bind(task_id).execute(&mut *tx).await.unwrap();
-    sqlx::query("INSERT INTO execution_leases(resource_key,task_id,owner_token,fence,state,acquired_at,heartbeat_at,expires_at) VALUES(?,?,?,?,'active',?,?,?)")
-        .bind(resource).bind(task_id).bind(lease_owner).bind(lease_fence).bind(now).bind(now).bind(&expires).execute(&mut *tx).await.unwrap();
-    tx.commit().await.unwrap();
-}
-
 async fn g3_disposition(
     pool: &sqlx::SqlitePool,
     delivery_id: &str,
@@ -679,23 +646,36 @@ async fn g3_acknowledged_at(pool: &sqlx::SqlitePool, delivery_id: &str) -> Optio
         .unwrap()
 }
 
-/// G3: the scoped atomic ACK writer commits the identity with the
-/// acknowledgement, is idempotent on an exact duplicate, refuses a conflicting
-/// identity or a wrong lease fence, and rolls back every change on a SQL fault.
+/// G3a: the scoped atomic ACK writer commits the identity with the
+/// acknowledgement through the real recovery lineage, is a read-only
+/// confirmation on an exact duplicate (no lease re-check), refuses a
+/// conflicting identity or a wrong lease fence, and rolls back every change on
+/// a SQL fault.
 #[tokio::test]
 async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
-    // A plain migrated database (no matrix cutover) so the scoped writer runs
-    // without a recovery scope.
+    // A real scoped writer: bootstrap the non-admin recovery scope on an empty
+    // database, then insert and classify the durable rows inside a scoped
+    // transaction so the ACK runs through the scoped lineage writer (not the
+    // unscoped path).
     let f = Fixture::new();
     let pool = crate::storage::connect(f.root.path().join("state.db"))
         .await
         .unwrap();
     crate::storage::migrate(&pool).await.unwrap();
-    let store = crate::storage::ReliabilityStore::new(pool.clone());
+    let context = crate::storage::recovery_eligibility::bootstrap_nonadmin(&pool, false)
+        .await
+        .unwrap();
+    let scope = crate::storage::recovery_eligibility::RecoveryScope::new(
+        context,
+        crate::storage::recovery_eligibility::EffectDomain::Local,
+        None,
+    );
     let runtime_instance = uuid::Uuid::now_v7().to_string();
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let endpoint = "00000000-0000-0000-0000-000000000001";
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = crate::storage::recovery_eligibility::writer::begin(&pool, Some(&scope))
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO conversations(conversation_id,participants_json) VALUES('conversation','[]')",
     )
@@ -708,23 +688,63 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
         .bind(&runtime_instance).bind(&now).bind(&now).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO runtime_owner_evidence(instance_token,runtime_generation,evidence_revision,state,pid,proc_starttime,process_fingerprint,boot_id,boottime_ns,captured_at,barrier_epoch,barrier_state,in_flight_spawns,child_scan_state,child_snapshot,is_current,max_age_seconds) VALUES(?,1,1,'live',1,1,'pid:g3','boot-g3',1,?,0,'open',0,'inaccessible','{}',1,30)")
         .bind(&runtime_instance).bind(&now).execute(&mut *tx).await.unwrap();
+    // Persisted sessions: the first ACK validates session ownership against these.
+    // The live index is unique on (endpoint_id, conversation_id, cwd), so each
+    // session needs its own cwd.
+    for (index, session) in ["session-1", "session-2", "session-3"].iter().enumerate() {
+        sqlx::query("INSERT INTO sessions(session_id,endpoint_id,conversation_id,cwd,backend_id,protocol_version,state,created_at,updated_at) VALUES(?,?,'conversation',?,'g3-fixture@1',1,'ready',?,?)")
+            .bind(session).bind(endpoint).bind(format!("/g3/{index}")).bind(&now).bind(&now).execute(&mut *tx).await.unwrap();
+    }
+    // Three deliveries, each with its own task, admission, lease and disposition.
+    let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let (resource1, lease_owner) = ("g3-resource-1", uuid::Uuid::now_v7().to_string());
+    let (resource2, lease_owner2) = ("g3-resource-2", uuid::Uuid::now_v7().to_string());
+    let (resource3, lease_owner3) = ("g3-resource-3", uuid::Uuid::now_v7().to_string());
+    for (task, delivery, resource, owner) in [
+        ("task-1", "delivery-1", resource1, &lease_owner),
+        ("task-2", "delivery-2", resource2, &lease_owner2),
+        ("task-3", "delivery-3", resource3, &lease_owner3),
+    ] {
+        sqlx::query("INSERT INTO tasks(task_id,root_task_id,from_agent,to_agent,conversation_id,text,priority,depth,hops,version) VALUES(?,?,'from','to','conversation','fixture',1,0,0,0)")
+            .bind(task).bind(task).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO task_admissions(task_id,state,revision,runtime_instance,created_at,updated_at) VALUES(?,'running',1,?,?,?)")
+            .bind(task).bind(&runtime_instance).bind(&now).bind(&now).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO deliveries(delivery_id,task_id,attempt,target_endpoint_id,dispatched_at,acknowledged_at) VALUES(?,?,1,?,?,NULL)")
+            .bind(delivery).bind(task).bind(endpoint).bind(&now).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO delivery_dispositions(delivery_id,task_id,attempt,state) VALUES(?,?,1,'prepared')")
+            .bind(delivery).bind(task).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO execution_leases(resource_key,task_id,owner_token,fence,state,acquired_at,heartbeat_at,expires_at) VALUES(?,?,?,1,'active',?,?,?)")
+            .bind(resource).bind(task).bind(owner).bind(&now).bind(&now).bind(&expires).execute(&mut *tx).await.unwrap();
+    }
+    // Classify every durable row into the recovery lineage so the scoped writer
+    // is actually exercised.
+    let identities = crate::storage::recovery_eligibility::inventory::identities(&mut tx)
+        .await
+        .unwrap();
+    for table in [
+        "agents",
+        "conversations",
+        "runtime_instances",
+        "runtime_owner_evidence",
+        "sessions",
+        "tasks",
+        "task_events",
+        "deliveries",
+        "task_admissions",
+        "execution_leases",
+        "delivery_dispositions",
+    ] {
+        for identity in identities.iter().filter(|identity| identity.table == table) {
+            crate::storage::recovery_eligibility::writer::inserted(&mut tx, Some(&scope), identity)
+                .await
+                .unwrap();
+        }
+    }
     tx.commit().await.unwrap();
+    let store = crate::storage::ReliabilityStore::with_recovery(pool.clone(), scope);
 
-    // delivery-1: matching commit, then idempotent duplicate, then conflict.
-    let resource1 = "g3-resource-1";
-    let lease_owner = uuid::Uuid::now_v7().to_string();
-    g3_setup_delivery(
-        &pool,
-        "task-1",
-        "delivery-1",
-        endpoint,
-        &runtime_instance,
-        resource1,
-        &lease_owner,
-        1,
-        &now,
-    )
-    .await;
+    // delivery-1: matching commit, then read-only duplicate, then conflict.
     let identity = g3_identity(
         "task-1",
         "delivery-1",
@@ -735,6 +755,7 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
         1,
         "session-1",
     );
+    let lineage_before: String = g3_lineage_digest(&pool, "delivery-1").await;
     assert!(
         store
             .acknowledge_delivery_with_attempt_identity("delivery-1", "session-1", &now, &identity)
@@ -750,13 +771,22 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
         Some(identity.serialize().unwrap().as_str())
     );
     assert!(g3_acknowledged_at(&pool, "delivery-1").await.is_some());
-    // Exact duplicate is idempotent.
+    // The scoped writer tracked the lineage and advanced it on commit.
+    let lineage_after: String = g3_lineage_digest(&pool, "delivery-1").await;
+    assert_ne!(
+        lineage_before, lineage_after,
+        "scoped writer must advance the lineage on commit"
+    );
+    // Expire the lease; the committed exact duplicate must still confirm as a
+    // read-only check (it does not re-read the lease state).
+    sqlx::query("UPDATE execution_leases SET expires_at='2000-01-01T00:00:00Z' WHERE resource_key=? AND task_id=?")
+        .bind(resource1).bind("task-1").execute(&pool).await.unwrap();
     assert!(
         store
             .acknowledge_delivery_with_attempt_identity("delivery-1", "session-1", &now, &identity)
             .await
             .unwrap(),
-        "exact duplicate must be idempotent"
+        "exact duplicate must confirm without a live lease"
     );
     // A conflicting identity (different lease owner) is refused.
     let conflicting = g3_identity(
@@ -783,20 +813,6 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
     );
 
     // delivery-2: a wrong lease fence is refused and leaves no partial change.
-    let resource2 = "g3-resource-2";
-    let lease_owner2 = uuid::Uuid::now_v7().to_string();
-    g3_setup_delivery(
-        &pool,
-        "task-2",
-        "delivery-2",
-        endpoint,
-        &runtime_instance,
-        resource2,
-        &lease_owner2,
-        1,
-        &now,
-    )
-    .await;
     let wrong_fence = g3_identity(
         "task-2",
         "delivery-2",
@@ -828,20 +844,6 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
     assert!(g3_acknowledged_at(&pool, "delivery-2").await.is_none());
 
     // delivery-3: a SQL fault during the disposition update rolls back the ACK.
-    let resource3 = "g3-resource-3";
-    let lease_owner3 = uuid::Uuid::now_v7().to_string();
-    g3_setup_delivery(
-        &pool,
-        "task-3",
-        "delivery-3",
-        endpoint,
-        &runtime_instance,
-        resource3,
-        &lease_owner3,
-        1,
-        &now,
-    )
-    .await;
     sqlx::query("CREATE TRIGGER g3_fault BEFORE UPDATE ON delivery_dispositions WHEN NEW.delivery_id='delivery-3' BEGIN SELECT RAISE(ABORT, 'g3-test-fault'); END")
         .execute(&pool)
         .await
@@ -875,5 +877,21 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
     );
 
     pool.close().await;
-    println!("R141 G3: scoped ACK writer commit/idempotent/conflict/fence/rollback verified");
+    println!(
+        "R141 G3a: scoped ACK writer commit/lineage/read-only-duplicate/conflict/fence/rollback verified"
+    );
+}
+
+/// Read the recovery-lineage digest recorded for a delivery's disposition row.
+async fn g3_lineage_digest(pool: &sqlx::SqlitePool, delivery_id: &str) -> String {
+    let identity = crate::storage::recovery_eligibility::writer::text_identity(
+        "delivery_dispositions",
+        delivery_id,
+    )
+    .unwrap();
+    sqlx::query_scalar("SELECT original_digest FROM offline_recovery_rows WHERE table_name='delivery_dispositions' AND canonical_pk=?")
+        .bind(&identity.key)
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }

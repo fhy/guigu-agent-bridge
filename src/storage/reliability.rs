@@ -897,12 +897,15 @@ impl ReliabilityStore {
     }
 
     /// Atomically acknowledges an ordinary leased ACP delivery together with
-    /// its `acp-attempt-identity-v1` descriptor. Every fact is validated
-    /// against the durable rows before any mutation; a missing or conflicting
-    /// fact, or a SQL failure, rolls back the whole transaction. An exact
-    /// duplicate of a committed acknowledgement is idempotent; a conflicting
-    /// identity or a pre-existing unbound acknowledgement is refused, never
-    /// silently upgraded.
+    /// its `acp-attempt-identity-v1` descriptor. The first acknowledgement
+    /// validates the durable association, the admission runtime instance, the
+    /// active (live and active) runtime with its current live generation, the
+    /// persisted session ownership, and the exact active unexpired execution
+    /// lease before any mutation; a missing or conflicting fact, or a SQL
+    /// failure, rolls back the whole transaction. A committed exact duplicate
+    /// is a read-only confirmation that does not re-check the lease and grants
+    /// no execution authority; a conflicting identity or a pre-existing unbound
+    /// acknowledgement is refused, never silently upgraded.
     pub(crate) async fn acknowledge_delivery_with_attempt_identity(
         &self,
         delivery_id: &str,
@@ -920,7 +923,33 @@ impl ReliabilityStore {
             .serialize()
             .map_err(|_| ReliabilityError::Malformed)?;
         let mut tx = writer::begin(&self.pool, self.recovery.as_ref()).await?;
-        // Validate the delivery association before any mutation.
+        // Read the disposition first. A committed exact duplicate is a read-only
+        // confirmation: it does not re-check the (now possibly expired) lease and
+        // grants no execution authority. Only a prepared disposition takes the
+        // full validation and mutation path below.
+        let existing: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT state,child_fingerprint FROM delivery_dispositions WHERE delivery_id=?",
+        )
+        .bind(delivery_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let existing = existing.ok_or(ReliabilityError::Malformed)?;
+        if existing.0 == "acknowledged" {
+            // Committed. Idempotent only when the identity matches exactly; a
+            // conflicting identity or a pre-existing unbound ACK is refused and
+            // never silently upgraded. No lease or execution authority is read.
+            return if existing.1.as_deref() == Some(fingerprint.as_str()) {
+                Ok(true)
+            } else {
+                Err(ReliabilityError::Malformed)
+            };
+        }
+        if existing.0 != "prepared" {
+            return Err(ReliabilityError::Malformed);
+        }
+        // First ACK: validate the durable association, admission, the active
+        // runtime, the persisted session ownership, and the exact active
+        // unexpired lease before any mutation.
         let delivery_row = sqlx::query(
             "SELECT task_id,attempt,target_endpoint_id FROM deliveries WHERE delivery_id=?",
         )
@@ -943,10 +972,28 @@ impl ReliabilityStore {
         if admission.as_deref() != Some(identity.runtime_instance.as_str()) {
             return Err(ReliabilityError::Malformed);
         }
-        // Validate the current active runtime generation.
-        let generation: Option<i64> = sqlx::query_scalar("SELECT runtime_generation FROM runtime_owner_evidence WHERE instance_token=? AND is_current=1")
-            .bind(&identity.runtime_instance).fetch_optional(&mut *tx).await?;
+        // The runtime must be live and active, and the generation must be the
+        // current live one. A stopped or fenced runtime cannot acknowledge.
+        let generation: Option<i64> = sqlx::query_scalar(
+            "SELECT e.runtime_generation FROM runtime_owner_evidence e \
+             JOIN runtime_instances r USING(instance_token) \
+             WHERE e.instance_token=? AND e.is_current=1 AND e.state='live' AND r.state='active'",
+        )
+        .bind(&identity.runtime_instance)
+        .fetch_optional(&mut *tx)
+        .await?;
         if generation != Some(identity.runtime_generation) {
+            return Err(ReliabilityError::Malformed);
+        }
+        // The session must be persisted and owned by the delivery's endpoint.
+        let session_rows: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sessions WHERE session_id=? AND endpoint_id=?",
+        )
+        .bind(session_id)
+        .bind(&identity.endpoint_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if session_rows != 1 {
             return Err(ReliabilityError::Malformed);
         }
         // Validate the exact active unexpired execution lease.
@@ -954,26 +1001,6 @@ impl ReliabilityStore {
             .bind(&identity.resource_key).bind(&identity.task_id).bind(&identity.lease_owner).bind(identity.lease_fence).bind(now)
             .fetch_one(&mut *tx).await?;
         if lease != 1 {
-            return Err(ReliabilityError::Malformed);
-        }
-        // Idempotency and conflict check on the disposition.
-        let existing: Option<(String, Option<String>)> = sqlx::query_as(
-            "SELECT state,child_fingerprint FROM delivery_dispositions WHERE delivery_id=?",
-        )
-        .bind(delivery_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let existing = existing.ok_or(ReliabilityError::Malformed)?;
-        if existing.0 == "acknowledged" {
-            // Committed. Idempotent only when the identity matches exactly;
-            // a conflicting identity or an unbound ACK cannot be upgraded.
-            return if existing.1.as_deref() == Some(fingerprint.as_str()) {
-                Ok(true)
-            } else {
-                Err(ReliabilityError::Malformed)
-            };
-        }
-        if existing.0 != "prepared" {
             return Err(ReliabilityError::Malformed);
         }
         // Apply the ACK, session and child_fingerprint atomically with lineage.
