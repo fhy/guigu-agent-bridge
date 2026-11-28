@@ -44,7 +44,7 @@ use crate::acp::client::{AcpClient, AcpLimits};
 use crate::acp::error::{AcpError, Phase};
 use crate::acp::session::{SessionState, SqliteSessionStore, StoredSession};
 use crate::acp::transport::AcpSpawnGate;
-use crate::acp::{bounded, client};
+use crate::acp::{AcpAttemptIdentity, LeaseDeliveryIdentity, bounded, client};
 use crate::bus::RegisteredEndpoint;
 use crate::bus::{
     BusFuture, Clock, DispatchError, DispatchOutcome, DispatchRequest, TaskDispatcher,
@@ -481,8 +481,43 @@ impl AcpDispatcher {
         })
     }
 
+    /// Stage one for the ordinary leased path: the caller already holds the
+    /// execution lease, so the acceptance is committed together with the typed
+    /// attempt identity instead of an unbound acknowledgement.
+    ///
+    /// The identity is derived from the configured spawn gate (runtime
+    /// instance) and the actual child of the retained transport. A dispatcher
+    /// without that owner wiring cannot derive the identity, so it keeps the
+    /// plain acknowledgement; that is a configuration difference, not a missing
+    /// fact. Once the identity path is taken (spawn gate present), a missing or
+    /// conflicting fact rolls the whole acknowledgement back — it never falls
+    /// back to an unbound acknowledgement.
+    pub(crate) async fn deliver_with_lease_identity(
+        &self,
+        request: &DispatchRequest<'_>,
+        lease: &LeaseDeliveryIdentity,
+    ) -> Result<(), DispatchError> {
+        let lease_identity = if self.inner.spawn_gate.is_some() {
+            Some(lease)
+        } else {
+            None
+        };
+        self.deliver_inner(request, lease_identity)
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = %request.task.task_id, delivery_id = %request.delivery_id, attempt = request.attempt, stage = "acp-delivery", category = error.category(), "ACP delivery failed before acknowledgement");
+                DispatchError::NotAccepted {
+                    reason: reason_of(&error),
+                }
+            })
+    }
+
     /// Stage one: make the session ready and record the acceptance.
-    async fn deliver_inner(&self, request: &DispatchRequest<'_>) -> Result<(), AcpError> {
+    async fn deliver_inner(
+        &self,
+        request: &DispatchRequest<'_>,
+        lease_identity: Option<&LeaseDeliveryIdentity>,
+    ) -> Result<(), AcpError> {
         let endpoint = request.target.id();
         let conversation = request.task.conversation_id;
         tracing::debug!(task_id = %request.task.task_id, delivery_id = %request.delivery_id, attempt = request.attempt, stage = "acp-delivery", legacy_acp_results = self.inner.legacy_results, allow_nonterminal_end_turn = self.inner.allow_nonterminal_end_turn, "effective ACP completion contract");
@@ -657,6 +692,15 @@ impl AcpDispatcher {
                         &binding,
                     )
                     .await
+            } else if let Some(lease) = lease_identity {
+                self.acknowledge_with_attempt_identity(
+                    reliability,
+                    request,
+                    &session_id,
+                    &now,
+                    lease,
+                )
+                .await
             } else {
                 reliability
                     .acknowledge_delivery(&request.delivery_id.to_string(), &session_id, &now)
@@ -699,6 +743,70 @@ impl AcpDispatcher {
             "acp delivery accepted"
         );
         Ok(())
+    }
+
+    /// Build the `acp-attempt-identity-v1` descriptor from the live facts and
+    /// commit it atomically with the acknowledgement. A missing fact is an
+    /// error, never a fallback to an unbound acknowledgement.
+    async fn acknowledge_with_attempt_identity(
+        &self,
+        reliability: &crate::storage::ReliabilityStore,
+        request: &DispatchRequest<'_>,
+        session_id: &str,
+        now: &str,
+        lease: &LeaseDeliveryIdentity,
+    ) -> Result<bool, crate::storage::ReliabilityError> {
+        use crate::storage::ReliabilityError;
+        let gate = self
+            .inner
+            .spawn_gate
+            .as_ref()
+            .ok_or(ReliabilityError::Malformed)?;
+        let runtime_instance = gate.generation().to_owned();
+        let runtime_generation = reliability
+            .runtime_generation(&runtime_instance)
+            .await?
+            .ok_or(ReliabilityError::Malformed)?;
+        let child_pid = self
+            .inner
+            .transport
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|transport| transport.child_pid()))
+            .ok_or(ReliabilityError::Malformed)?;
+        let (child_pid, child_starttime, executable_fingerprint, domain_device, domain_inode) =
+            gate.binding_identity_for_pid(child_pid)
+                .ok_or(ReliabilityError::Malformed)?;
+        let boot_id = crate::storage::RuntimeOwnerEvidence::capture()
+            .ok_or(ReliabilityError::Malformed)?
+            .boot_id;
+        let lease_fence = i64::try_from(lease.fence).map_err(|_| ReliabilityError::Malformed)?;
+        let identity = AcpAttemptIdentity::new(
+            request.task.task_id.to_string(),
+            request.delivery_id.to_string(),
+            i64::from(request.attempt),
+            request.target.id().to_string(),
+            SessionOwnerBinding::digest(session_id),
+            runtime_instance,
+            runtime_generation,
+            lease.resource.clone(),
+            lease.owner.clone(),
+            lease_fence,
+            child_pid,
+            child_starttime,
+            boot_id,
+            executable_fingerprint,
+            domain_device,
+            domain_inode,
+        );
+        reliability
+            .acknowledge_delivery_with_attempt_identity(
+                &request.delivery_id.to_string(),
+                session_id,
+                now,
+                &identity,
+            )
+            .await
     }
 
     /// Stage two: run the turn to its terminal answer.
@@ -904,7 +1012,7 @@ impl TaskDispatcher for AcpDispatcher {
         request: DispatchRequest<'a>,
     ) -> BusFuture<'a, Result<(), DispatchError>> {
         Box::pin(async move {
-            self.deliver_inner(&request).await.map_err(|error| {
+            self.deliver_inner(&request, None).await.map_err(|error| {
                 tracing::error!(task_id = %request.task.task_id, delivery_id = %request.delivery_id, attempt = request.attempt, stage = "acp-delivery", category = error.category(), "ACP delivery failed before acknowledgement");
                 DispatchError::NotAccepted {
                     reason: reason_of(&error),

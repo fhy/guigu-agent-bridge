@@ -896,6 +896,109 @@ impl ReliabilityStore {
         Ok(true)
     }
 
+    /// Atomically acknowledges an ordinary leased ACP delivery together with
+    /// its `acp-attempt-identity-v1` descriptor. Every fact is validated
+    /// against the durable rows before any mutation; a missing or conflicting
+    /// fact, or a SQL failure, rolls back the whole transaction. An exact
+    /// duplicate of a committed acknowledgement is idempotent; a conflicting
+    /// identity or a pre-existing unbound acknowledgement is refused, never
+    /// silently upgraded.
+    pub(crate) async fn acknowledge_delivery_with_attempt_identity(
+        &self,
+        delivery_id: &str,
+        session_id: &str,
+        now: &str,
+        identity: &crate::acp::AcpAttemptIdentity,
+    ) -> Result<bool, ReliabilityError> {
+        if !identity.validate()
+            || identity.delivery_id != delivery_id
+            || identity.session_digest != SessionOwnerBinding::digest(session_id)
+        {
+            return Err(ReliabilityError::Malformed);
+        }
+        let fingerprint = identity
+            .serialize()
+            .map_err(|_| ReliabilityError::Malformed)?;
+        let mut tx = writer::begin(&self.pool, self.recovery.as_ref()).await?;
+        // Validate the delivery association before any mutation.
+        let delivery_row = sqlx::query(
+            "SELECT task_id,attempt,target_endpoint_id FROM deliveries WHERE delivery_id=?",
+        )
+        .bind(delivery_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(ReliabilityError::Malformed)?;
+        if delivery_row.try_get::<String, _>("task_id")? != identity.task_id
+            || delivery_row.try_get::<i64, _>("attempt")? != identity.attempt
+            || delivery_row.try_get::<String, _>("target_endpoint_id")? != identity.endpoint_id
+        {
+            return Err(ReliabilityError::Malformed);
+        }
+        // Validate the admission runtime instance.
+        let admission: Option<String> =
+            sqlx::query_scalar("SELECT runtime_instance FROM task_admissions WHERE task_id=?")
+                .bind(&identity.task_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if admission.as_deref() != Some(identity.runtime_instance.as_str()) {
+            return Err(ReliabilityError::Malformed);
+        }
+        // Validate the current active runtime generation.
+        let generation: Option<i64> = sqlx::query_scalar("SELECT runtime_generation FROM runtime_owner_evidence WHERE instance_token=? AND is_current=1")
+            .bind(&identity.runtime_instance).fetch_optional(&mut *tx).await?;
+        if generation != Some(identity.runtime_generation) {
+            return Err(ReliabilityError::Malformed);
+        }
+        // Validate the exact active unexpired execution lease.
+        let lease: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_leases WHERE resource_key=? AND task_id=? AND owner_token=? AND fence=? AND state='active' AND expires_at>?")
+            .bind(&identity.resource_key).bind(&identity.task_id).bind(&identity.lease_owner).bind(identity.lease_fence).bind(now)
+            .fetch_one(&mut *tx).await?;
+        if lease != 1 {
+            return Err(ReliabilityError::Malformed);
+        }
+        // Idempotency and conflict check on the disposition.
+        let existing: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT state,child_fingerprint FROM delivery_dispositions WHERE delivery_id=?",
+        )
+        .bind(delivery_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let existing = existing.ok_or(ReliabilityError::Malformed)?;
+        if existing.0 == "acknowledged" {
+            // Committed. Idempotent only when the identity matches exactly;
+            // a conflicting identity or an unbound ACK cannot be upgraded.
+            return if existing.1.as_deref() == Some(fingerprint.as_str()) {
+                Ok(true)
+            } else {
+                Err(ReliabilityError::Malformed)
+            };
+        }
+        if existing.0 != "prepared" {
+            return Err(ReliabilityError::Malformed);
+        }
+        // Apply the ACK, session and child_fingerprint atomically with lineage.
+        let identity_row = writer::text_identity("deliveries", delivery_id)?;
+        let mutation =
+            writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &identity_row).await?;
+        let delivery = sqlx::query("UPDATE deliveries SET acknowledged_at=? WHERE delivery_id=? AND acknowledged_at IS NULL")
+            .bind(now).bind(delivery_id).execute(&mut *tx).await?;
+        writer::complete_mutation(&mut tx, self.recovery.as_ref(), mutation).await?;
+        let identity_row = writer::text_identity("delivery_dispositions", delivery_id)?;
+        let mutation =
+            writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &identity_row).await?;
+        let disposition = sqlx::query("UPDATE delivery_dispositions SET state='acknowledged',session_id=?,child_fingerprint=? WHERE delivery_id=? AND state='prepared'")
+            .bind(session_id).bind(&fingerprint).bind(delivery_id).execute(&mut *tx).await?;
+        if delivery.rows_affected() != disposition.rows_affected() {
+            return Err(ReliabilityError::Malformed);
+        }
+        writer::complete_mutation(&mut tx, self.recovery.as_ref(), mutation).await?;
+        if delivery.rows_affected() == 0 {
+            return Err(ReliabilityError::Malformed);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Reserve an external event exactly once. A duplicate returns the
     /// immutable winner and never changes routing or admission facts.
     pub async fn reserve_receipt(

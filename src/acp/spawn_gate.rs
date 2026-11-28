@@ -211,6 +211,41 @@ impl AcpSpawnGate {
         self.domain.scan(epoch)
     }
 
+    /// The runtime instance token this gate was configured for.
+    pub(crate) fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    /// The spawn registration for the child with the exact `pid`, matched by
+    /// PID rather than by position so a retained transport is never confused
+    /// with an unrelated registered child.
+    pub(crate) fn binding_identity_for_pid(
+        &self,
+        pid: u32,
+    ) -> Option<(i64, i64, String, i64, i64)> {
+        let state = self.state.0.lock().ok()?;
+        let identity = state
+            .children
+            .iter()
+            .find(|entry| registered_pid(entry) == Some(pid))?;
+        let pid = registered_pid(identity)? as i64;
+        let starttime = identity
+            .split(";starttime=")
+            .nth(1)?
+            .split(';')
+            .next()?
+            .parse()
+            .ok()?;
+        let executable = identity
+            .split(";exe=")
+            .nth(1)?
+            .split(';')
+            .next()?
+            .to_owned();
+        let (device, inode) = self.domain.identity()?;
+        Some((pid, starttime, executable, device as i64, inode as i64))
+    }
+
     pub(crate) fn binding_identity(&self) -> Option<(i64, i64, String, i64, i64)> {
         let state = self.state.0.lock().ok()?;
         let identity = state.children.first()?;
@@ -266,6 +301,15 @@ impl AcpSpawnGate {
             })
             .collect()
     }
+}
+
+fn registered_pid(identity: &str) -> Option<u32> {
+    identity
+        .strip_prefix("pid=")?
+        .split(';')
+        .next()?
+        .parse()
+        .ok()
 }
 
 impl Drop for SpawnReservation {

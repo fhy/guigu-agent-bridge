@@ -56,6 +56,7 @@
 //! - **No production assembly.** Nothing here is wired into `main`; the assembly
 //!   (pool, `sync_agents`, `AcpDispatcher` construction) belongs to T017.
 
+mod attempt_identity;
 pub mod client;
 pub mod error;
 pub mod framing;
@@ -72,6 +73,7 @@ pub mod result;
 pub mod schema;
 pub mod session;
 mod spawn_gate;
+pub(crate) use attempt_identity::{AcpAttemptIdentity, LeaseDeliveryIdentity};
 pub(crate) use spawn_gate::JoinedChildren;
 pub mod transport;
 

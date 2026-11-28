@@ -49,8 +49,8 @@ impl wiremock::Respond for Replies {
             .set_delay(Duration::from_secs(delay))
     }
 }
-fn config(f: &Fixture, server: &MockServer) -> Config {
-    let mut config = f.config(true, &server.uri());
+pub(super) fn config_at(root: &std::path::Path, server_uri: &str) -> Config {
+    let mut config = Fixture::config_at(root, true, server_uri);
     config.bridge.shutdown_timeout_seconds = 30;
     let worker = config.agents.get_mut("worker").unwrap();
     worker.enabled = true;
@@ -77,6 +77,9 @@ fn config(f: &Fixture, server: &MockServer) -> Config {
         .rooms
         .insert("!room:example.test".into(), "worker".into());
     config
+}
+pub(super) fn config(f: &Fixture, server: &MockServer) -> Config {
+    config_at(f.root.path(), &server.uri())
 }
 pub(super) async fn start(f: &Fixture, server: &MockServer) -> AppRuntime {
     let capture = crate::test_diagnostics::Capture::default();

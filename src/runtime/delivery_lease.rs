@@ -6,7 +6,17 @@ impl LeasedAcpDispatcher {
         request: DispatchRequest<'_>,
         lease: &mut Lease,
     ) -> Result<(), DispatchError> {
-        let delivery = self.dispatcher.deliver(request.clone());
+        // The resource, owner and fence are immutable across renewals, so the
+        // identity is captured once from the acquired lease. The owner is the
+        // independently generated lease token, never the runtime instance.
+        let identity = crate::acp::LeaseDeliveryIdentity {
+            resource: lease.resource.to_string(),
+            owner: lease.owner.to_string(),
+            fence: lease.fence,
+        };
+        let delivery = self
+            .dispatcher
+            .deliver_with_lease_identity(&request, &identity);
         tokio::pin!(delivery);
         let heartbeat = (self.policy.lease_ttl / 2).max(Duration::from_millis(1));
         loop {

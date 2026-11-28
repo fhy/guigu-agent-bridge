@@ -892,7 +892,23 @@ impl AppRuntime {
         output_spool
             .recover_assembling(&runtime_instance)
             .await
-            .map_err(|_| AppError::Assembly("durable output recovery failed"))?;
+            .map_err(|e| {
+                let detail = match &e {
+                    crate::acp::output::OutputSpoolError::Store(
+                        crate::storage::OutputStoreError::Sql(sql_err),
+                    ) => format!("sqlx: {sql_err:?}"),
+                    other => format!("{other}"),
+                };
+                tracing::error!(
+                    category = "startup-recovery",
+                    phase = "output-assembling",
+                    emission = "startup-recovery-output-assembling-error",
+                    error = %e,
+                    detail = %detail,
+                    "durable output recovery failed"
+                );
+                AppError::Assembly("durable output recovery failed")
+            })?;
         tracing::info!(
             category = "startup-recovery",
             phase = "output-assembling",

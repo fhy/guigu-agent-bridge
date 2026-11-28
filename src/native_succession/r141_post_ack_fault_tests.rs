@@ -1,0 +1,879 @@
+//! R141: Post-ACK failure convergence with a real AppRuntime restart.
+//! F1: the first-generation AppRuntime runs in a separate transient child process so
+//! that its owner PID is genuinely dead when the second generation starts. This is the
+//! real abnormal-recovery path: the first process exits (abruptly, after a failed
+//! shutdown) and the second process must recover and run a new task to completion.
+use super::*;
+// Reuses the shared C4 loopback support module; this test only exercises a
+// subset of its helpers, so the unused remainder is intentionally allowed.
+#[path = "history_completion_support.rs"]
+#[allow(dead_code)]
+mod support;
+use support::*;
+use tracing::instrument::WithSubscriber;
+
+/// Child: runs only when launched by the parent transient unit (R141_FAULT_ROOT set).
+/// Starts the first-generation AppRuntime on the shared root/config, installs the
+/// finalization fault, writes a ready marker with its PID, follows the
+/// running/fault/shutdown path, then exits 86 (abrupt, no clean shutdown) so its owner
+/// PID becomes dead. It must not construct/delete a TempDir or overwrite the shared
+/// config, database or crypto identity.
+#[tokio::test]
+#[ignore = "R141 F1 child: launched by the parent transient unit, not run in the normal suite"]
+async fn r141_fault_child() {
+    let Ok(root) = std::env::var("R141_FAULT_ROOT") else {
+        return;
+    };
+    let server = std::env::var("R141_FAULT_SERVER").unwrap();
+    let root = std::path::Path::new(&root);
+    let capture = crate::test_diagnostics::Capture::default();
+    let _ = tracing::subscriber::set_global_default(capture.subscriber());
+
+    // 1. Start the first-generation AppRuntime on the shared root/config.
+    let runtime = crate::app::AppRuntime::start_with_config_and_a2a_faults(
+        root.join("bridge.toml"),
+        config_at(root, &server),
+        std::sync::Arc::new(crate::a2a::NoFault),
+    )
+    .with_subscriber(capture.subscriber())
+    .await
+    .expect("child first runtime must start");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if runtime.health_state().snapshot().await.readiness == crate::runtime::Readiness::Ready
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("child runtime ready");
+    let pool = runtime.test_storage_pool();
+    watermark(&pool, "C").await;
+
+    // 2. Install the finalization-fault trigger (running -> terminal blocked).
+    sqlx::query(
+        "CREATE TRIGGER r141_block_finalize BEFORE UPDATE ON task_admissions \
+         WHEN OLD.state = 'running' \
+         BEGIN SELECT RAISE(ABORT, 'r141-test-finalize-fault'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 3. Write the ready marker with the child PID under the disposable root.
+    let pid = std::process::id();
+    std::fs::write(root.join("r141-child-ready"), format!("pid={pid}\n")).unwrap();
+    eprintln!("R141 child ready pid={pid}");
+
+    // 4. Wait for the task to reach 'running' (the parent submits it via the Stream).
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let state: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM task_admissions WHERE state = 'running' LIMIT 1",
+            )
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            if state.as_deref() == Some("running") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("child task should reach running");
+
+    // 5. Wait for the finalize to fail (grace period), then confirm still 'running'.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM task_admissions WHERE state = 'running' LIMIT 1")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    eprintln!("R141 child: running={state:?}");
+
+    // 6. Attempt shutdown (expected to fail with RequiredOwner event-write).
+    drop(pool);
+    let shutdown_result = runtime.shutdown().await;
+    eprintln!("R141 child first shutdown: {shutdown_result:?}");
+
+    // 7. Retain ACK/state evidence (readbacks) before exiting.
+    let pool = crate::storage::connect(root.join("state.db"))
+        .await
+        .unwrap();
+    let task_states: Vec<(String, String)> =
+        sqlx::query_as("SELECT task_id, state FROM task_admissions")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let owner_states: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT instance_token, state, process_fingerprint FROM runtime_instances")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let owner_evidence: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT instance_token, state, barrier_state FROM runtime_owner_evidence WHERE is_current=1")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    eprintln!("R141 child pre-exit: task_admissions={task_states:?}");
+    eprintln!("R141 child pre-exit: runtime_instances={owner_states:?}");
+    eprintln!("R141 child pre-exit: runtime_owner_evidence={owner_evidence:?}");
+    pool.close().await;
+
+    // 8. Print the completed-phase marker, flush diagnostics, and exit 86 (abrupt).
+    eprintln!("R141 child completed-phase=shutdown-fault pid={pid}");
+    eprintln!("R141 child capture:\n{}", capture.output());
+    std::process::exit(86);
+}
+
+/// G2: reusable redacted snapshot of the interrupted task's full state tuple.
+#[allow(clippy::type_complexity)]
+async fn g2_snapshot(pool: &sqlx::SqlitePool, task_id: &str, label: &str) {
+    eprintln!("=== R141 G2 snapshot [{label}] task={task_id} ===");
+    let admission: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT runtime_instance, state, revision FROM task_admissions WHERE task_id=?",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    eprintln!("  admission: {admission:?}");
+    let delivery: Option<(String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT delivery_id, attempt, acknowledged_at FROM deliveries WHERE task_id=?",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    eprintln!("  delivery: {delivery:?}");
+    let disposition: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT state, reason_code, session_id, child_fingerprint, reap_status FROM delivery_dispositions WHERE task_id=?")
+            .bind(task_id).fetch_optional(pool).await.unwrap();
+    eprintln!("  disposition: {disposition:?}");
+    let leases: Vec<(String, String, i64, String, String)> =
+        sqlx::query_as("SELECT resource_key, owner_token, fence, state, expires_at FROM execution_leases WHERE task_id=?")
+            .bind(task_id).fetch_all(pool).await.unwrap();
+    eprintln!("  leases(count={}): {leases:?}", leases.len());
+    let continuation: Option<(String, String, i64, i64, String)> =
+        sqlx::query_as("SELECT delivery_id, resource_key, lease_fence, revision, state FROM task_continuations WHERE task_id=?")
+            .bind(task_id).fetch_optional(pool).await.unwrap();
+    eprintln!("  continuation: {continuation:?}");
+    let bindings: Vec<(String, String, i64, String, i64, i64, i64, i64, String)> =
+        sqlx::query_as("SELECT binding_id, delivery_id, attempt, runtime_instance, runtime_generation, resource_key, owner_fence, binding_revision, child_pid FROM session_owner_bindings WHERE task_id=?")
+            .bind(task_id).fetch_all(pool).await.unwrap();
+    eprintln!(
+        "  session_owner_bindings(count={}): {bindings:?}",
+        bindings.len()
+    );
+    let work_queue: Option<(String, i64, String)> = sqlx::query_as(
+        "SELECT state, revision, target_endpoint_id FROM agent_work_queue WHERE task_id=?",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    eprintln!("  work_queue: {work_queue:?}");
+    let workspace: Option<(String, i64, i64, String)> = sqlx::query_as(
+        "SELECT runtime_owner, owner_fence, revision, state FROM workspace_claims WHERE task_id=?",
+    )
+    .bind(task_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    eprintln!("  workspace: {workspace:?}");
+    let output_sets: Vec<(String, i64, i64, String, String, i64, i64)> =
+        sqlx::query_as("SELECT set_id, attempt, turn, runtime_fence, state, segment_count, acknowledged_cursor FROM acp_output_sets WHERE task_id=?")
+            .bind(task_id).fetch_all(pool).await.unwrap();
+    eprintln!(
+        "  output_sets(count={}): {output_sets:?}",
+        output_sets.len()
+    );
+    let segments: Vec<(String, i64, String, String)> =
+        sqlx::query_as("SELECT set_id, segment_index, content_hash, state FROM acp_output_segments WHERE set_id IN (SELECT set_id FROM acp_output_sets WHERE task_id=?)")
+            .bind(task_id).fetch_all(pool).await.unwrap();
+    eprintln!("  segments(count={}): {segments:?}", segments.len());
+    let delivery_segments: Vec<(String, i64, String)> =
+        sqlx::query_as("SELECT set_id, delivery_index, stable_txn_id FROM acp_output_delivery_segments WHERE set_id IN (SELECT set_id FROM acp_output_sets WHERE task_id=?)")
+            .bind(task_id).fetch_all(pool).await.unwrap();
+    eprintln!(
+        "  delivery_segments(count={}): {delivery_segments:?}",
+        delivery_segments.len()
+    );
+    let outbox: Vec<(String, String, String, String)> =
+        sqlx::query_as("SELECT source_kind, source_id, state, stable_txn_id FROM projection_outbox WHERE source_id=?")
+            .bind(task_id).fetch_all(pool).await.unwrap();
+    eprintln!("  outbox(count={}): {outbox:?}", outbox.len());
+    let lineage: Vec<(String, String, String, String, String)> =
+        sqlx::query_as("SELECT table_name, canonical_pk, disposition, original_revision, original_digest FROM offline_recovery_rows WHERE table_name IN ('execution_leases','delivery_dispositions','task_continuations','task_admissions') AND canonical_pk LIKE ?")
+            .bind(format!("%{task_id}%")).fetch_all(pool).await.unwrap();
+    eprintln!("  lineage(count={}): {lineage:?}", lineage.len());
+    let owner: Option<(String, String)> =
+        sqlx::query_as("SELECT instance_token, state FROM runtime_instances")
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+    eprintln!("  owner: {owner:?}");
+    let evidence: Vec<(String, String, String, i64, i64)> =
+        sqlx::query_as("SELECT instance_token, state, barrier_state, evidence_revision, is_current FROM runtime_owner_evidence")
+            .fetch_all(pool).await.unwrap();
+    eprintln!("  evidence: {evidence:?}");
+    eprintln!("=== R141 G2 snapshot [{label}] end ===");
+}
+
+/// Parent: drives the real process-restart regression.
+#[tokio::test]
+async fn r141_post_ack_sql_fault_restart_new_task_completes_no_replay() {
+    let capture = crate::test_diagnostics::Capture::default();
+    let _ = tracing::subscriber::set_global_default(capture.subscriber());
+
+    // 1. Prepare the fixture; the parent retains the fresh Fixture, MockServer and Stream.
+    let (f, server, stream) = prepare().await;
+
+    // 2. Launch the first-generation AppRuntime in a separate transient child process.
+    let unit = format!("r141-fault-{}", uuid::Uuid::now_v7());
+    let mut child = tokio::process::Command::new("systemd-run")
+        .args(["--user", "--wait", "--pipe", "--collect", "--unit", &unit])
+        .arg("--property=RuntimeMaxSec=180")
+        .arg(format!(
+            "--setenv=R141_FAULT_ROOT={}",
+            f.root.path().display()
+        ))
+        .arg(format!("--setenv=R141_FAULT_SERVER={}", server.uri()))
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "native_succession::history_runtime::r141_post_ack_fault::r141_fault_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn r141 fault child");
+
+    // 3. Wait for the child ready marker (and detect early child exit).
+    let marker = f.root.path().join("r141-child-ready");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(210);
+    let mut early_exit = false;
+    loop {
+        if marker.exists() {
+            break;
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            early_exit = true;
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if early_exit {
+        let output = child.wait_with_output().await.unwrap();
+        eprintln!(
+            "R141 child exited early:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        panic!("R141 child exited before writing the ready marker");
+    }
+
+    // 4. The child is ready; submit the task via the Stream (exactly as D1).
+    *stream.0.lock().unwrap() = ("E".into(), vec![event("$task-one", "complete a test task")]);
+
+    // 5. Await the child's completion (it processes the task, fails finalize, exits 86).
+    let output =
+        match tokio::time::timeout(Duration::from_secs(210), child.wait_with_output()).await {
+            Ok(output) => output.expect("wait child output"),
+            Err(_) => {
+                // Timeout: the future (owning `child`) was dropped, so `kill_on_drop`
+                // killed the systemd-run process. Stop the unit explicitly.
+                let _ = tokio::process::Command::new("systemctl")
+                    .args(["--user", "stop", &unit])
+                    .output()
+                    .await;
+                panic!("R141 child wait timed out after 210s");
+            }
+        };
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    eprintln!("R141 child stdout:\n{stdout}");
+    eprintln!("R141 child stderr:\n{stderr}");
+    assert_eq!(output.status.code(), Some(86), "child must exit 86");
+    assert!(
+        stdout.contains("completed-phase=shutdown-fault")
+            || stderr.contains("completed-phase=shutdown-fault"),
+        "child must print the completed-phase marker"
+    );
+
+    // 6. Verify the stored owner PID equals the child PID, differs from parent, and is absent.
+    let child_pid: u32 = std::fs::read_to_string(&marker)
+        .unwrap()
+        .trim()
+        .strip_prefix("pid=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let parent_pid = std::process::id();
+    assert_ne!(
+        child_pid, parent_pid,
+        "child PID must differ from parent PID"
+    );
+    let pool = crate::storage::connect(f.root.path().join("state.db"))
+        .await
+        .unwrap();
+    let owner_rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT instance_token, state, process_fingerprint FROM runtime_instances")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    eprintln!("R141 parent: runtime_instances={owner_rows:?}");
+    let stored_pid = owner_rows.iter().find_map(|(_, _, fp)| {
+        fp.split("pid:")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .and_then(|s| s.parse::<u32>().ok())
+    });
+    eprintln!("R141 owner pid stored={stored_pid:?} child={child_pid} parent={parent_pid}");
+    assert_eq!(
+        stored_pid,
+        Some(child_pid),
+        "stored owner PID must equal the child PID"
+    );
+    assert!(
+        !std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
+        "child PID {child_pid} must be absent (process exited)"
+    );
+
+    // 7. Only now remove the injected trigger.
+    sqlx::query("DROP TRIGGER r141_block_finalize")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 8. Retain the existing lease wait (35s) so the recovery path can engage.
+    eprintln!("R141 waiting for lease expiry (35s)...");
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    let lease_expired: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM execution_leases WHERE state='active' AND strftime('%s',expires_at)<=strftime('%s','now')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    eprintln!("R141 expired active leases: {lease_expired}");
+    let g2_task_id: String = sqlx::query_scalar("SELECT task_id FROM task_admissions LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    g2_snapshot(&pool, &g2_task_id, "pre-restart").await;
+    pool.close().await;
+
+    // 9. Second startup with the D1 unconditional log capture.
+    let capture2 = crate::test_diagnostics::Capture::default();
+    let result2 = crate::app::AppRuntime::start_with_config_and_a2a_faults(
+        f.root.path().join("bridge.toml"),
+        config(&f, &server),
+        std::sync::Arc::new(crate::a2a::NoFault),
+    )
+    .with_subscriber(capture2.subscriber())
+    .await;
+    eprintln!(
+        "R141 second runtime startup capture ({}):\n{}",
+        if result2.is_err() { "Err" } else { "Ok" },
+        capture2.output()
+    );
+    let runtime2 = result2.expect("second runtime must start");
+    let pool2 = runtime2.test_storage_pool();
+
+    // D1: record the initial health snapshot of the returned runtime.
+    let initial_health = runtime2.health_state().snapshot().await;
+    eprintln!(
+        "R141 second runtime initial health: readiness={:?} diagnostic={:?}",
+        initial_health.readiness, initial_health.diagnostic
+    );
+
+    if initial_health.readiness == crate::runtime::Readiness::RecoveryBlocked {
+        // D1: the returned runtime is already held in RecoveryBlocked. Do not
+        // watermark or submit new work to a held runtime. Record its health,
+        // close the test pool, normally shut down the owned runtime, print the
+        // shutdown result, then fail the existing readiness requirement.
+        eprintln!(
+            "R141 second runtime held in RecoveryBlocked at return; shutting down without new work"
+        );
+        g2_snapshot(&pool2, &g2_task_id, "post-refusal").await;
+        pool2.close().await;
+        let shutdown_result2 = runtime2.shutdown().await;
+        eprintln!("R141 second runtime shutdown (held): {shutdown_result2:?}");
+        assert_eq!(
+            initial_health.readiness,
+            crate::runtime::Readiness::Ready,
+            "app must be Ready after restart (held in RecoveryBlocked)"
+        );
+    } else {
+        // Normal path: poll for Ready, then submit a new independent task.
+        for i in 0..12 {
+            let h = runtime2.health_state().snapshot().await;
+            if h.readiness == crate::runtime::Readiness::Ready {
+                break;
+            }
+            eprintln!(
+                "R141 second runtime poll {}: readiness={:?} diagnostic={:?}",
+                i, h.readiness, h.diagnostic
+            );
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let health = runtime2.health_state().snapshot().await;
+        eprintln!(
+            "R141 second runtime final: readiness={:?} diagnostic={:?}",
+            health.readiness, health.diagnostic
+        );
+        watermark(&pool2, "E").await;
+
+        // Verify app is Ready after restart.
+        assert_eq!(
+            runtime2.health_state().snapshot().await.readiness,
+            crate::runtime::Readiness::Ready,
+            "app must be Ready after restart"
+        );
+
+        // Submit a new independent task.
+        *stream.0.lock().unwrap() = (
+            "F".into(),
+            vec![event("$task-two", "complete another test task")],
+        );
+        watermark(&pool2, "F").await;
+
+        // Verify the new task completes, bound to $task-two (not a global count).
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let r = replies(&server).await;
+                let n: usize = r
+                    .iter()
+                    .filter(|(_, v)| v["m.relates_to"]["m.in_reply_to"]["event_id"] == "$task-two")
+                    .count();
+                if n == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("$task-two must produce exactly one reply");
+
+        // Verify the original request is NOT replayed (no reply for $task-one).
+        let replies = replies(&server).await;
+        let task_one_replies: Vec<_> = replies
+            .iter()
+            .filter(|(_, v)| v["m.relates_to"]["m.in_reply_to"]["event_id"] == "$task-one")
+            .collect();
+        assert_eq!(
+            task_one_replies.len(),
+            0,
+            "original request must NOT be replayed after restart"
+        );
+
+        drop(pool2);
+        runtime2.shutdown().await.unwrap();
+        println!("R141 post-ACK fault: restart ok, new task completed, no replay");
+    }
+}
+
+/// Wait until the mock server has recorded at least one reply for `event_id`.
+async fn wait_reply(server: &MockServer, event_id: &str) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let r = replies(server).await;
+            let n = r
+                .iter()
+                .filter(|(_, v)| v["m.relates_to"]["m.in_reply_to"]["event_id"] == event_id)
+                .count();
+            if n >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a reply for the task");
+}
+
+/// G3: the ordinary leased ACP path commits each acknowledgement together with
+/// its own immutable `acp-attempt-identity-v1` descriptor. Two successive tasks
+/// on one conversation each get a distinct identity, with no queue row and no
+/// `session_owner_bindings` row.
+#[tokio::test]
+async fn r141_g3_ordinary_leased_ack_identity_two_tasks_same_session() {
+    let capture = crate::test_diagnostics::Capture::default();
+    let _ = tracing::subscriber::set_global_default(capture.subscriber());
+    let (f, server, stream) = prepare().await;
+    let runtime = start(&f, &server).await;
+    let pool = runtime.test_storage_pool();
+
+    // Task one.
+    *stream.0.lock().unwrap() = (
+        "D".into(),
+        vec![event("$g3-task-one", "complete a test task")],
+    );
+    watermark(&pool, "D").await;
+    wait_reply(&server, "$g3-task-one").await;
+
+    // Task two, same conversation.
+    *stream.0.lock().unwrap() = (
+        "E".into(),
+        vec![event("$g3-task-two", "complete another test task")],
+    );
+    watermark(&pool, "E").await;
+    wait_reply(&server, "$g3-task-two").await;
+
+    // Both acknowledgements carry their own immutable identity. The disposition
+    // transitions to `terminal` once the turn completes, but the identity is
+    // preserved in `child_fingerprint`, so match on that.
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT d.task_id, d.delivery_id, d.child_fingerprint FROM delivery_dispositions d WHERE d.child_fingerprint IS NOT NULL AND d.state IN ('acknowledged','terminal') ORDER BY d.task_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    eprintln!("R141 G3 acknowledged dispositions: {rows:?}");
+    assert_eq!(
+        rows.len(),
+        2,
+        "both tasks must be acknowledged with an identity"
+    );
+    let identity_one: serde_json::Value = serde_json::from_str(&rows[0].2).unwrap();
+    let identity_two: serde_json::Value = serde_json::from_str(&rows[1].2).unwrap();
+    assert_eq!(identity_one["schema"], "acp-attempt-identity-v1");
+    assert_eq!(identity_two["schema"], "acp-attempt-identity-v1");
+    assert_eq!(identity_one["task_id"], rows[0].0);
+    assert_eq!(identity_two["task_id"], rows[1].0);
+    assert_eq!(identity_one["delivery_id"], rows[0].1);
+    assert_eq!(identity_two["delivery_id"], rows[1].1);
+    assert_ne!(
+        identity_one["delivery_id"], identity_two["delivery_id"],
+        "each ACK has its own immutable identity"
+    );
+    assert_ne!(
+        identity_one["lease_owner"], identity_two["lease_owner"],
+        "each task acquires its own lease owner"
+    );
+    assert!(
+        identity_one["runtime_instance"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        identity_one["runtime_generation"]
+            .as_i64()
+            .is_some_and(|g| g >= 1)
+    );
+    assert!(identity_one["child_pid"].as_i64().is_some_and(|p| p >= 1));
+    assert!(identity_one["lease_fence"].as_i64().is_some_and(|f| f >= 1));
+    assert!(
+        identity_one["session_digest"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64)
+    );
+
+    // The ordinary path writes no queue row and no session_owner_bindings row.
+    let queue: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_work_queue")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(queue, 0, "ordinary path must have no queue row");
+    let bindings: i64 = sqlx::query_scalar("SELECT count(*) FROM session_owner_bindings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        bindings, 0,
+        "ordinary path must have no session_owner_bindings row"
+    );
+
+    drop(pool);
+    runtime.shutdown().await.unwrap();
+    println!("R141 G3: ordinary leased ACK identity persisted for two tasks on one session");
+}
+
+/// Build a valid `acp-attempt-identity-v1` descriptor for the writer tests. The
+/// child facts are fixed valid values: the writer validates the durable
+/// association, admission, generation and lease, not the child facts.
+#[allow(clippy::too_many_arguments)]
+fn g3_identity(
+    task_id: &str,
+    delivery_id: &str,
+    endpoint: &str,
+    runtime_instance: &str,
+    resource: &str,
+    lease_owner: &str,
+    lease_fence: i64,
+    session_id: &str,
+) -> crate::acp::AcpAttemptIdentity {
+    crate::acp::AcpAttemptIdentity::new(
+        task_id.to_owned(),
+        delivery_id.to_owned(),
+        1,
+        endpoint.to_owned(),
+        crate::storage::session_owner_binding::SessionOwnerBinding::digest(session_id),
+        runtime_instance.to_owned(),
+        1,
+        resource.to_owned(),
+        lease_owner.to_owned(),
+        lease_fence,
+        12345,
+        67890,
+        "boot-g3".to_owned(),
+        "/usr/bin/g3-mock".to_owned(),
+        1,
+        2,
+    )
+}
+
+/// Insert one delivery's worth of durable rows for the writer tests. `now` is
+/// the same instant the writer will use, so `dispatched_at <= acknowledged_at`
+/// and the lease is unexpired at the writer's clock.
+#[allow(clippy::too_many_arguments)]
+async fn g3_setup_delivery(
+    pool: &sqlx::SqlitePool,
+    task_id: &str,
+    delivery_id: &str,
+    endpoint: &str,
+    runtime_instance: &str,
+    resource: &str,
+    lease_owner: &str,
+    lease_fence: i64,
+    now: &str,
+) {
+    let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO tasks(task_id,root_task_id,from_agent,to_agent,conversation_id,text,priority,depth,hops,version) VALUES(?,?,'from','to','conversation','fixture',1,0,0,0)")
+        .bind(task_id).bind(task_id).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO task_admissions(task_id,state,revision,runtime_instance,created_at,updated_at) VALUES(?,'running',1,?,?,?)")
+        .bind(task_id).bind(runtime_instance).bind(now).bind(now).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO deliveries(delivery_id,task_id,attempt,target_endpoint_id,dispatched_at,acknowledged_at) VALUES(?,?,1,?,?,NULL)")
+        .bind(delivery_id).bind(task_id).bind(endpoint).bind(now).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO delivery_dispositions(delivery_id,task_id,attempt,state) VALUES(?,?,1,'prepared')")
+        .bind(delivery_id).bind(task_id).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO execution_leases(resource_key,task_id,owner_token,fence,state,acquired_at,heartbeat_at,expires_at) VALUES(?,?,?,?,'active',?,?,?)")
+        .bind(resource).bind(task_id).bind(lease_owner).bind(lease_fence).bind(now).bind(now).bind(&expires).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn g3_disposition(
+    pool: &sqlx::SqlitePool,
+    delivery_id: &str,
+) -> (String, Option<String>, Option<String>) {
+    sqlx::query_as("SELECT state, session_id, child_fingerprint FROM delivery_dispositions WHERE delivery_id=?")
+        .bind(delivery_id).fetch_one(pool).await.unwrap()
+}
+
+async fn g3_acknowledged_at(pool: &sqlx::SqlitePool, delivery_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT acknowledged_at FROM deliveries WHERE delivery_id=?")
+        .bind(delivery_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// G3: the scoped atomic ACK writer commits the identity with the
+/// acknowledgement, is idempotent on an exact duplicate, refuses a conflicting
+/// identity or a wrong lease fence, and rolls back every change on a SQL fault.
+#[tokio::test]
+async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
+    // A plain migrated database (no matrix cutover) so the scoped writer runs
+    // without a recovery scope.
+    let f = Fixture::new();
+    let pool = crate::storage::connect(f.root.path().join("state.db"))
+        .await
+        .unwrap();
+    crate::storage::migrate(&pool).await.unwrap();
+    let store = crate::storage::ReliabilityStore::new(pool.clone());
+    let runtime_instance = uuid::Uuid::now_v7().to_string();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let endpoint = "00000000-0000-0000-0000-000000000001";
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO conversations(conversation_id,participants_json) VALUES('conversation','[]')",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO agents(endpoint_id,agent_id,transport,enabled,capabilities_json) VALUES(?,'g3-fixture','acp',1,'[]')")
+        .bind(endpoint).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO runtime_instances(instance_token,started_at,heartbeat_at,state,process_fingerprint) VALUES(?,?,?,'active','pid:g3')")
+        .bind(&runtime_instance).bind(&now).bind(&now).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO runtime_owner_evidence(instance_token,runtime_generation,evidence_revision,state,pid,proc_starttime,process_fingerprint,boot_id,boottime_ns,captured_at,barrier_epoch,barrier_state,in_flight_spawns,child_scan_state,child_snapshot,is_current,max_age_seconds) VALUES(?,1,1,'live',1,1,'pid:g3','boot-g3',1,?,0,'open',0,'inaccessible','{}',1,30)")
+        .bind(&runtime_instance).bind(&now).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    // delivery-1: matching commit, then idempotent duplicate, then conflict.
+    let resource1 = "g3-resource-1";
+    let lease_owner = uuid::Uuid::now_v7().to_string();
+    g3_setup_delivery(
+        &pool,
+        "task-1",
+        "delivery-1",
+        endpoint,
+        &runtime_instance,
+        resource1,
+        &lease_owner,
+        1,
+        &now,
+    )
+    .await;
+    let identity = g3_identity(
+        "task-1",
+        "delivery-1",
+        endpoint,
+        &runtime_instance,
+        resource1,
+        &lease_owner,
+        1,
+        "session-1",
+    );
+    assert!(
+        store
+            .acknowledge_delivery_with_attempt_identity("delivery-1", "session-1", &now, &identity)
+            .await
+            .unwrap(),
+        "matching identity must commit"
+    );
+    let (state, session, fingerprint) = g3_disposition(&pool, "delivery-1").await;
+    assert_eq!(state, "acknowledged");
+    assert_eq!(session.as_deref(), Some("session-1"));
+    assert_eq!(
+        fingerprint.as_deref(),
+        Some(identity.serialize().unwrap().as_str())
+    );
+    assert!(g3_acknowledged_at(&pool, "delivery-1").await.is_some());
+    // Exact duplicate is idempotent.
+    assert!(
+        store
+            .acknowledge_delivery_with_attempt_identity("delivery-1", "session-1", &now, &identity)
+            .await
+            .unwrap(),
+        "exact duplicate must be idempotent"
+    );
+    // A conflicting identity (different lease owner) is refused.
+    let conflicting = g3_identity(
+        "task-1",
+        "delivery-1",
+        endpoint,
+        &runtime_instance,
+        resource1,
+        &uuid::Uuid::now_v7().to_string(),
+        1,
+        "session-1",
+    );
+    assert!(
+        store
+            .acknowledge_delivery_with_attempt_identity(
+                "delivery-1",
+                "session-1",
+                &now,
+                &conflicting
+            )
+            .await
+            .is_err(),
+        "conflicting identity must be refused"
+    );
+
+    // delivery-2: a wrong lease fence is refused and leaves no partial change.
+    let resource2 = "g3-resource-2";
+    let lease_owner2 = uuid::Uuid::now_v7().to_string();
+    g3_setup_delivery(
+        &pool,
+        "task-2",
+        "delivery-2",
+        endpoint,
+        &runtime_instance,
+        resource2,
+        &lease_owner2,
+        1,
+        &now,
+    )
+    .await;
+    let wrong_fence = g3_identity(
+        "task-2",
+        "delivery-2",
+        endpoint,
+        &runtime_instance,
+        resource2,
+        &lease_owner2,
+        999,
+        "session-2",
+    );
+    assert!(
+        store
+            .acknowledge_delivery_with_attempt_identity(
+                "delivery-2",
+                "session-2",
+                &now,
+                &wrong_fence
+            )
+            .await
+            .is_err(),
+        "wrong lease fence must be refused"
+    );
+    let (state, _session, fingerprint) = g3_disposition(&pool, "delivery-2").await;
+    assert_eq!(
+        state, "prepared",
+        "refusal must leave the disposition prepared"
+    );
+    assert!(fingerprint.is_none());
+    assert!(g3_acknowledged_at(&pool, "delivery-2").await.is_none());
+
+    // delivery-3: a SQL fault during the disposition update rolls back the ACK.
+    let resource3 = "g3-resource-3";
+    let lease_owner3 = uuid::Uuid::now_v7().to_string();
+    g3_setup_delivery(
+        &pool,
+        "task-3",
+        "delivery-3",
+        endpoint,
+        &runtime_instance,
+        resource3,
+        &lease_owner3,
+        1,
+        &now,
+    )
+    .await;
+    sqlx::query("CREATE TRIGGER g3_fault BEFORE UPDATE ON delivery_dispositions WHEN NEW.delivery_id='delivery-3' BEGIN SELECT RAISE(ABORT, 'g3-test-fault'); END")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let identity3 = g3_identity(
+        "task-3",
+        "delivery-3",
+        endpoint,
+        &runtime_instance,
+        resource3,
+        &lease_owner3,
+        1,
+        "session-3",
+    );
+    assert!(
+        store
+            .acknowledge_delivery_with_attempt_identity("delivery-3", "session-3", &now, &identity3)
+            .await
+            .is_err(),
+        "SQL fault must fail the acknowledgement"
+    );
+    let (state, _session, fingerprint) = g3_disposition(&pool, "delivery-3").await;
+    assert_eq!(
+        state, "prepared",
+        "SQL fault must roll back the disposition"
+    );
+    assert!(fingerprint.is_none());
+    assert!(
+        g3_acknowledged_at(&pool, "delivery-3").await.is_none(),
+        "SQL fault must roll back the delivery acknowledgement"
+    );
+
+    pool.close().await;
+    println!("R141 G3: scoped ACK writer commit/idempotent/conflict/fence/rollback verified");
+}

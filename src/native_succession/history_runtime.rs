@@ -12,6 +12,8 @@ mod effects;
 mod hold;
 #[path = "history_lifecycle_tests.rs"]
 mod lifecycle;
+#[path = "r141_post_ack_fault_tests.rs"]
+mod r141_post_ack_fault;
 use super::history_fixture;
 use crate::{
     app::AppRuntime,
