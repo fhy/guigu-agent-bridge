@@ -706,11 +706,22 @@ impl AcpDispatcher {
                     .acknowledge_delivery(&request.delivery_id.to_string(), &session_id, &now)
                     .await
             })
-            .map_err(|_| AcpError::Storage {
-                source: crate::storage::StorageError::Malformed {
-                    field: "delivery_dispositions",
-                    detail: "delivery acknowledgement failed".into(),
-                },
+            .map_err(|error| {
+                // First-error sanitized log: the ReliabilityError Display is a
+                // fixed, value-free message (no prompt/session/token/path), so
+                // it is safe to record. The nested sqlx error is never logged.
+                tracing::warn!(
+                    error = %error,
+                    delivery_id = %request.delivery_id,
+                    attempt = request.attempt,
+                    "acp delivery acknowledgement first error (sanitized)"
+                );
+                AcpError::Storage {
+                    source: crate::storage::StorageError::Malformed {
+                        field: "delivery_dispositions",
+                        detail: "delivery acknowledgement failed".into(),
+                    },
+                }
             })?;
             if !acknowledged {
                 return Err(AcpError::Storage {

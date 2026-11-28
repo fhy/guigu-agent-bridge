@@ -900,12 +900,15 @@ impl ReliabilityStore {
     /// its `acp-attempt-identity-v1` descriptor. The first acknowledgement
     /// validates the durable association, the admission runtime instance, the
     /// active (live and active) runtime with its current live generation, the
-    /// persisted session ownership, and the exact active unexpired execution
-    /// lease before any mutation; a missing or conflicting fact, or a SQL
-    /// failure, rolls back the whole transaction. A committed exact duplicate
-    /// is a read-only confirmation that does not re-check the lease and grants
-    /// no execution authority; a conflicting identity or a pre-existing unbound
-    /// acknowledgement is refused, never silently upgraded.
+    /// persisted session ownership (endpoint and the task's conversation), and
+    /// the exact active unexpired execution lease before any mutation; a
+    /// missing or conflicting fact, or a SQL failure, rolls back the whole
+    /// transaction. A committed exact duplicate is a read-only confirmation
+    /// that verifies the persisted session, the non-empty delivery ACK, and the
+    /// associated fields; it does not re-check the lease, grants no execution
+    /// authority, and changes no timestamp, lineage, or successor lease. A
+    /// conflicting identity or a pre-existing unbound acknowledgement is
+    /// refused, never silently upgraded.
     pub(crate) async fn acknowledge_delivery_with_attempt_identity(
         &self,
         delivery_id: &str,
@@ -935,14 +938,40 @@ impl ReliabilityStore {
         .await?;
         let existing = existing.ok_or(ReliabilityError::Malformed)?;
         if existing.0 == "acknowledged" {
-            // Committed. Idempotent only when the identity matches exactly; a
-            // conflicting identity or a pre-existing unbound ACK is refused and
-            // never silently upgraded. No lease or execution authority is read.
-            return if existing.1.as_deref() == Some(fingerprint.as_str()) {
-                Ok(true)
-            } else {
-                Err(ReliabilityError::Malformed)
-            };
+            // Committed. A read-only confirmation: verify the persisted
+            // session, the non-empty delivery ACK, and the associated fields
+            // before confirming. A conflicting identity or a pre-existing
+            // unbound ACK is refused and never silently upgraded. No lease or
+            // execution authority is read, and no timestamp, lineage, or
+            // successor lease is changed.
+            let committed: (
+                Option<String>,
+                Option<String>,
+                String,
+                i64,
+                Option<String>,
+                String,
+            ) = sqlx::query_as(
+                "SELECT d.session_id, d.child_fingerprint, d.task_id, d.attempt, \
+                 dl.acknowledged_at, dl.target_endpoint_id \
+                 FROM delivery_dispositions d \
+                 JOIN deliveries dl ON dl.delivery_id = d.delivery_id \
+                 WHERE d.delivery_id=?",
+            )
+            .bind(delivery_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(ReliabilityError::Malformed)?;
+            if committed.1.as_deref() != Some(fingerprint.as_str())
+                || committed.0.as_deref() != Some(session_id)
+                || committed.2 != identity.task_id
+                || committed.3 != identity.attempt
+                || committed.4.is_none()
+                || committed.5 != identity.endpoint_id
+            {
+                return Err(ReliabilityError::Malformed);
+            }
+            return Ok(true);
         }
         if existing.0 != "prepared" {
             return Err(ReliabilityError::Malformed);
@@ -985,12 +1014,17 @@ impl ReliabilityStore {
         if generation != Some(identity.runtime_generation) {
             return Err(ReliabilityError::Malformed);
         }
-        // The session must be persisted and owned by the delivery's endpoint.
+        // The session must be persisted, owned by the delivery's endpoint, and
+        // bound to the task's conversation. A session from a different
+        // conversation on the same endpoint is refused.
         let session_rows: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM sessions WHERE session_id=? AND endpoint_id=?",
+            "SELECT count(*) FROM sessions s \
+             JOIN tasks t ON t.conversation_id = s.conversation_id \
+             WHERE s.session_id=? AND s.endpoint_id=? AND t.task_id=?",
         )
         .bind(session_id)
         .bind(&identity.endpoint_id)
+        .bind(&identity.task_id)
         .fetch_one(&mut *tx)
         .await?;
         if session_rows != 1 {

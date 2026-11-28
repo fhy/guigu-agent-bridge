@@ -596,6 +596,73 @@ async fn r141_g3_ordinary_leased_ack_identity_two_tasks_same_session() {
     println!("R141 G3: ordinary leased ACK identity persisted for two tasks on one session");
 }
 
+/// G3a-R1: the dispatcher's first-error sanitized log is emitted when the
+/// leased ACK fails. A SQL fault on the disposition update triggers the
+/// failure through the full runtime path; the log must be captured and must
+/// not leak the nested sqlx error.
+#[tokio::test]
+async fn r141_g3_ack_first_error_sanitized_log() {
+    let capture = crate::test_diagnostics::Capture::default();
+    let _ = tracing::subscriber::set_global_default(capture.subscriber());
+    let (f, server, stream) = prepare().await;
+    let runtime = start(&f, &server).await;
+    let pool = runtime.test_storage_pool();
+
+    // Fault the ACK: any attempt to set the disposition to 'acknowledged'
+    // aborts, so the dispatcher's first-error path is exercised.
+    sqlx::query(
+        "CREATE TRIGGER g3_ack_fault BEFORE UPDATE ON delivery_dispositions \
+         WHEN NEW.state = 'acknowledged' \
+         BEGIN SELECT RAISE(ABORT, 'g3-test-ack-fault'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Send a task; the ACK will fail and the sanitized log will be emitted.
+    *stream.0.lock().unwrap() = (
+        "D".into(),
+        vec![event("$g3-ack-fault", "complete a test task")],
+    );
+
+    // Wait for the sanitized first-error log to appear in the capture.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let output = capture.output();
+            if output.contains("acp delivery acknowledgement first error (sanitized)") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("sanitized first-error log must be emitted");
+
+    let output = capture.output();
+    assert!(
+        output.contains("acp delivery acknowledgement first error (sanitized)"),
+        "the sanitized first-error log must be emitted"
+    );
+    // The log must carry the delivery id and attempt (sanitized fields).
+    assert!(
+        output.contains("delivery_id="),
+        "the log must carry the delivery id"
+    );
+    assert!(
+        output.contains("attempt="),
+        "the log must carry the attempt"
+    );
+    // The nested sqlx error must never leak into the log.
+    assert!(
+        !output.contains("g3-test-ack-fault"),
+        "the nested sqlx error must not leak into the sanitized log"
+    );
+
+    drop(pool);
+    runtime.shutdown().await.unwrap();
+    println!("R141 G3a-R1: sanitized first-error log emitted on ACK failure");
+}
+
 /// Build a valid `acp-attempt-identity-v1` descriptor for the writer tests. The
 /// child facts are fixed valid values: the writer validates the durable
 /// association, admission, generation and lease, not the child facts.
@@ -695,16 +762,27 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
         sqlx::query("INSERT INTO sessions(session_id,endpoint_id,conversation_id,cwd,backend_id,protocol_version,state,created_at,updated_at) VALUES(?,?,'conversation',?,'g3-fixture@1',1,'ready',?,?)")
             .bind(session).bind(endpoint).bind(format!("/g3/{index}")).bind(&now).bind(&now).execute(&mut *tx).await.unwrap();
     }
-    // Three deliveries, each with its own task, admission, lease and disposition.
+    // A second conversation and a session in it, on the same endpoint: the
+    // first ACK must refuse a session that does not match the task's
+    // conversation.
+    sqlx::query("INSERT INTO conversations(conversation_id,participants_json) VALUES('other-conversation','[]')")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sessions(session_id,endpoint_id,conversation_id,cwd,backend_id,protocol_version,state,created_at,updated_at) VALUES('session-other',?,'other-conversation','/g3/other','g3-fixture@1',1,'ready',?,?)")
+        .bind(endpoint).bind(&now).bind(&now).execute(&mut *tx).await.unwrap();
+    // Four deliveries, each with its own task, admission, lease and disposition.
     let expires = (chrono::Utc::now() + chrono::Duration::hours(1))
         .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
     let (resource1, lease_owner) = ("g3-resource-1", uuid::Uuid::now_v7().to_string());
     let (resource2, lease_owner2) = ("g3-resource-2", uuid::Uuid::now_v7().to_string());
     let (resource3, lease_owner3) = ("g3-resource-3", uuid::Uuid::now_v7().to_string());
+    let (resource4, lease_owner4) = ("g3-resource-4", uuid::Uuid::now_v7().to_string());
     for (task, delivery, resource, owner) in [
         ("task-1", "delivery-1", resource1, &lease_owner),
         ("task-2", "delivery-2", resource2, &lease_owner2),
         ("task-3", "delivery-3", resource3, &lease_owner3),
+        ("task-4", "delivery-4", resource4, &lease_owner4),
     ] {
         sqlx::query("INSERT INTO tasks(task_id,root_task_id,from_agent,to_agent,conversation_id,text,priority,depth,hops,version) VALUES(?,?,'from','to','conversation','fixture',1,0,0,0)")
             .bind(task).bind(task).execute(&mut *tx).await.unwrap();
@@ -778,15 +856,36 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
         "scoped writer must advance the lineage on commit"
     );
     // Expire the lease; the committed exact duplicate must still confirm as a
-    // read-only check (it does not re-read the lease state).
+    // read-only check (it does not re-read the lease state). Capture the
+    // timestamp, lineage, and successor-lease state first: the duplicate must
+    // change none of them.
+    let ack_before: String = g3_acknowledged_at(&pool, "delivery-1").await.unwrap();
+    let lineage_dup_before: String = g3_lineage_digest(&pool, "delivery-1").await;
     sqlx::query("UPDATE execution_leases SET expires_at='2000-01-01T00:00:00Z' WHERE resource_key=? AND task_id=?")
         .bind(resource1).bind("task-1").execute(&pool).await.unwrap();
+    let lease_before: (String, String) = g3_lease_state(&pool, resource1, "task-1").await;
     assert!(
         store
             .acknowledge_delivery_with_attempt_identity("delivery-1", "session-1", &now, &identity)
             .await
             .unwrap(),
         "exact duplicate must confirm without a live lease"
+    );
+    // The read-only duplicate changed no timestamp, lineage, or successor lease.
+    assert_eq!(
+        g3_acknowledged_at(&pool, "delivery-1").await,
+        Some(ack_before.clone()),
+        "duplicate must not change the delivery timestamp"
+    );
+    assert_eq!(
+        g3_lineage_digest(&pool, "delivery-1").await,
+        lineage_dup_before,
+        "duplicate must not change the lineage"
+    );
+    assert_eq!(
+        g3_lease_state(&pool, resource1, "task-1").await,
+        lease_before,
+        "duplicate must not change the successor lease"
     );
     // A conflicting identity (different lease owner) is refused.
     let conflicting = g3_identity(
@@ -876,10 +975,58 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
         "SQL fault must roll back the delivery acknowledgement"
     );
 
+    // delivery-4: a session from a different conversation on the same endpoint
+    // is refused (the session must match the task's conversation).
+    let cross_conversation = g3_identity(
+        "task-4",
+        "delivery-4",
+        endpoint,
+        &runtime_instance,
+        resource4,
+        &lease_owner4,
+        1,
+        "session-other",
+    );
+    assert!(
+        store
+            .acknowledge_delivery_with_attempt_identity(
+                "delivery-4",
+                "session-other",
+                &now,
+                &cross_conversation
+            )
+            .await
+            .is_err(),
+        "a session from a different conversation must be refused"
+    );
+    let (state, _session, fingerprint) = g3_disposition(&pool, "delivery-4").await;
+    assert_eq!(
+        state, "prepared",
+        "cross-conversation refusal must leave the disposition prepared"
+    );
+    assert!(fingerprint.is_none());
+    assert!(g3_acknowledged_at(&pool, "delivery-4").await.is_none());
+
     pool.close().await;
     println!(
-        "R141 G3a: scoped ACK writer commit/lineage/read-only-duplicate/conflict/fence/rollback verified"
+        "R141 G3a: scoped ACK writer commit/lineage/read-only-duplicate/conflict/fence/rollback/cross-conversation verified"
     );
+}
+
+/// Read the successor lease state (state, expires_at) for a resource/task.
+async fn g3_lease_state(
+    pool: &sqlx::SqlitePool,
+    resource: &str,
+    task_id: &str,
+) -> (String, String) {
+    sqlx::query_as(
+        "SELECT state,expires_at FROM execution_leases WHERE resource_key=? AND task_id=?",
+    )
+    .bind(resource)
+    .bind(task_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 /// Read the recovery-lineage digest recorded for a delivery's disposition row.
