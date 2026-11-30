@@ -21,6 +21,95 @@ pub(crate) struct DurableOutputSpool {
     pub(super) store: OutputSpoolStore,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NativeOutput {
+    pub set_id: String,
+    pub state: String,
+    pub total_bytes: i64,
+    pub total_hash: String,
+    pub segments: Vec<OutputSegment>,
+    pub deliveries: Vec<DeliveryPart>,
+}
+
+impl DurableOutputSpool {
+    fn validate_native_files(&self, row: &NativeOutput) -> Result<(), OutputSpoolError> {
+        use std::collections::BTreeSet;
+        let dir = self.policy.spool_root.join("sets").join(&row.set_id);
+        let exists = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_dir() => true,
+            Ok(_) => return Err(OutputSpoolError::Identity),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if row.segments.iter().all(|s| s.state == "cleaned") {
+            return if !exists { Ok(()) } else { Err(OutputSpoolError::Identity) };
+        }
+        if row.state == "prepared" {
+            for part in &row.deliveries {
+                self.read_delivery(&PendingDelivery {
+                    part: part.clone(), spool: row.segments[part.spool_index as usize].clone(),
+                    total_bytes: row.total_bytes, total_hash: row.total_hash.clone(),
+                })?;
+            }
+            return Ok(());
+        }
+        // Only durable abandoned metadata permits files already removed by a prior attempt.
+        if !exists { return Ok(()); }
+        let mut names = BTreeSet::from(["manifest-v1.json".to_owned()]);
+        for segment in &row.segments {
+            names.insert(segment.relative_name.clone());
+            if dir.join(&segment.relative_name).try_exists()? {
+                output_files::read_segment(&self.policy.spool_root, segment)?;
+            }
+        }
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() || !entry.file_name().to_str().is_some_and(|n| names.contains(n)) {
+                return Err(OutputSpoolError::Identity);
+            }
+        }
+        let manifest = dir.join("manifest-v1.json");
+        if manifest.try_exists()? {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(manifest)?;
+            let value: output_files::Manifest = serde_json::from_reader(file).map_err(|_| OutputSpoolError::Identity)?;
+            if value.format != 1 || value.set_id != row.set_id || value.total_bytes != row.total_bytes as u64
+                || value.segments.len() != row.segments.len()
+                || value.segments.iter().zip(&row.segments).any(|(m,s)| m.index != s.index as u64 || m.start != s.byte_start as u64 || m.end != s.byte_end as u64 || m.hash != s.content_hash || m.name != s.relative_name)
+            { return Err(OutputSpoolError::Identity); }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn recover_native(
+        &self, expected: &crate::native_succession::state::State,
+        proof: &crate::native_succession::process::Exclusion,
+        revalidate: impl Fn() -> Result<(), sqlx::Error>,
+    ) -> Result<usize, OutputSpoolError> {
+        revalidate().map_err(OutputStoreError::from)?;
+        let rows = Box::pin(self.store.native_outputs(expected)).await?;
+        // Validate every selected file before the first durable change/deletion.
+        for row in &rows { self.validate_native_files(row)?; }
+        for row in &rows {
+            revalidate().map_err(OutputStoreError::from)?;
+            Box::pin(self.store.native_outputs(expected)).await?;
+            let abandoned = self.store.native_abandon(expected, proof, &row.set_id, &revalidate).await?;
+            revalidate().map_err(OutputStoreError::from)?;
+            let current = Box::pin(self.store.native_outputs(expected)).await?;
+            let actual = current.iter().find(|r| r.set_id == row.set_id).ok_or(OutputStoreError::Conflict)?;
+            if actual != &abandoned { return Err(OutputStoreError::Conflict.into()); }
+            self.validate_native_files(actual)?;
+            if actual.segments.iter().all(|s| s.state == "cleaned") { continue; }
+            revalidate().map_err(OutputStoreError::from)?;
+            self.cleanup_files(&row.set_id, &actual.segments)?;
+            self.store.native_finish_abandon(expected, proof, &row.set_id, &revalidate).await?;
+            tracing::info!(phase="native-output-abandonment", task=%expected.post_ack.as_ref().unwrap().attempt.identity.task_id, set=%row.set_id, "authenticated output abandonment cleanup completed");
+        }
+        self.store.verify_quota().await?;
+        Ok(rows.len())
+    }
+}
+
 pub(crate) struct DurableTurnOutput {
     sender: Option<tokio::sync::mpsc::Sender<String>>,
     join: tokio::task::JoinHandle<Result<(), OutputSpoolError>>,

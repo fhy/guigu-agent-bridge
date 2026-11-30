@@ -42,6 +42,8 @@ pub(crate) struct State {
     pub leases: Vec<(String, String, i64, String, String)>,
     pub isolated_projections: Vec<super::projections::Projection>,
     pub pre_accept: Option<super::pre_accept::Delivery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_ack: Option<super::post_ack::inputs::Inputs>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<(String, String)>,
     /// The current MatrixSync owner whose controlled stop is the exact
@@ -52,6 +54,7 @@ pub(crate) struct State {
     pub history_hold_owner: bool,
 }
 
+/// Caller holds a stable transaction for all reads; authenticated facts never escape it.
 pub(crate) async fn read(connection: &mut SqliteConnection) -> Result<Option<State>> {
     // A runtime row may have been durably stopped by the supported
     // recover-runtime command before native succession gets a chance to run.
@@ -66,6 +69,17 @@ pub(crate) async fn read(connection: &mut SqliteConnection) -> Result<Option<Sta
         .fetch_optional(&mut *connection).await?.ok_or_else(||refuse("not-native"))?;
     let generation: &str = control.get("generation");
     let operation: &str = control.get("cutover_operation_id");
+    let contained = if control.get::<Option<&str>, _>("restart_hold_state").is_none() {
+        let context = crate::storage::recovery_eligibility::EligibilityContext::NonAdmin {
+            generation: generation.into(),
+            revision: control.get("revision"),
+            matrix_enabled: true,
+            matrix_operation: Some(operation.into()),
+        };
+        Some(super::contained::read(connection, &context).await?)
+    } else {
+        None
+    };
     let rebuild_hold = control.get::<&str, _>("phase") == "refused"
         && control.get::<Option<&str>, _>("restart_hold_state") == Some("refused")
         && control.get::<Option<&str>, _>("restart_hold_reason") == Some("rebuild-history-gap")
@@ -91,6 +105,7 @@ pub(crate) async fn read(connection: &mut SqliteConnection) -> Result<Option<Sta
             generation,
             operation,
             control.get("revision"),
+            contained.as_ref(),
         )
         .await?
         {
@@ -119,7 +134,11 @@ pub(crate) async fn read(connection: &mut SqliteConnection) -> Result<Option<Sta
         }
         // No publisher will check effects on this path. A single owner's
         // succession must instead fence leases and close pre-accept work first.
-        if !crate::storage::owner_restart::guards::work_clear(connection).await? {
+        let clear = match &contained {
+            Some(set) => crate::storage::owner_restart::guards::work_clear_contained(connection, set).await?,
+            None => crate::storage::owner_restart::guards::work_clear(connection).await?,
+        };
+        if !clear {
             return Err(refuse("history-unresolved-effect"));
         }
         return Ok(None);
@@ -180,9 +199,17 @@ pub(crate) async fn read(connection: &mut SqliteConnection) -> Result<Option<Sta
     }
     let leases=sqlx::query_as("SELECT component,owner_token,epoch,state,expires_at FROM matrix_component_leases ORDER BY component").fetch_all(&mut *connection).await?;
     let isolated_projections = super::projections::read(connection).await?;
-    let pre_accept = super::pre_accept::read(connection, &owner.token).await?;
+    let post_ack = super::post_ack::inputs::read_candidate(connection, &owner).await?;
+    let pre_accept =
+        super::pre_accept::read_excluding(connection, &owner.token, post_ack.as_ref()).await?;
+    if pre_accept.is_some() && post_ack.is_some() {
+        return Err(refuse("mixed-delivery-inputs"));
+    }
     if pre_accept.is_some() && (batch.is_some() || hold.is_some()) {
         return Err(refuse("pre-acceptance-input-hold"));
+    }
+    if post_ack.is_some() && (batch.is_some() || hold.is_some()) {
+        return Err(refuse("post-ack-input-hold"));
     }
     // Terminal notification claims are independently isolated. Publication
     // still verifies every input payload and permits only dispositioned or
@@ -198,6 +225,7 @@ pub(crate) async fn read(connection: &mut SqliteConnection) -> Result<Option<Sta
         leases,
         isolated_projections,
         pre_accept,
+        post_ack,
         history,
         history_hold_owner,
     };

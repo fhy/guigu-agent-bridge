@@ -179,6 +179,40 @@ pub(crate) async fn begin<'pool>(
     ))
 }
 
+pub(crate) async fn begin_contained_read<'pool>(
+    pool: &'pool SqlitePool,
+    scope: Option<&RecoveryScope>,
+) -> Result<(ScopedTransaction<'pool>, Option<crate::native_succession::contained::Contained>), sqlx::Error> {
+    let guard = match scope {
+        Some(scope) => Some(scope.serial.clone().lock_owned().await),
+        None => None,
+    };
+    let mut transaction = ScopedTransaction::new(pool.begin().await?, None, guard);
+    let contained = match contained_for_scope(&mut transaction, scope).await {
+        Ok(contained) => contained,
+        Err(error) => {
+            transaction.rollback().await?;
+            return Err(error);
+        }
+    };
+    Ok((transaction, contained))
+}
+
+// Caller holds the scope serial guard and a stable transaction throughout use.
+pub(crate) async fn contained_for_scope(
+    connection: &mut SqliteConnection,
+    scope: Option<&RecoveryScope>,
+) -> Result<Option<crate::native_succession::contained::Contained>, sqlx::Error> {
+    let context = scope.filter(|scope| scope.domain != EffectDomain::LocalHold)
+        .map(RecoveryScope::context);
+    match context {
+        Some(context @ EligibilityContext::NonAdmin {
+            matrix_enabled: true, matrix_operation: Some(_), ..
+        }) => crate::native_succession::contained::read(connection, &context).await.map(Some),
+        _ => Ok(None),
+    }
+}
+
 // Borrowed-connection writers must enforce the same authority boundary as begin.
 // In particular, a direct BEGIN IMMEDIATE does not grant an offline caller scope.
 pub(crate) async fn validate_scope(

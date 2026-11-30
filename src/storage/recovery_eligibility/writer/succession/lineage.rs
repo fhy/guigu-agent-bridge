@@ -11,6 +11,7 @@ pub(super) async fn prepare(
         "runtime_instances"
             | "tasks"
             | "task_admissions"
+            | "task_continuations"
             | "deliveries"
             | "delivery_dispositions"
             | "execution_leases"
@@ -19,6 +20,8 @@ pub(super) async fn prepare(
             | "matrix_recovery_control"
             | "matrix_recovery_batches"
             | "matrix_recovery_coverage"
+            | "acp_output_sets"
+            | "acp_output_segments"
     ) {
         return Err(refused());
     }

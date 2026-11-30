@@ -1,5 +1,38 @@
 use super::*;
 
+async fn sessions_clear(
+    c: &mut SqliteConnection,
+    contained: Option<&crate::native_succession::contained::Contained>,
+) -> Result<(), sqlx::Error> {
+    let sessions: Vec<(String, bool)> = sqlx::query_as("SELECT s.session_id,EXISTS(SELECT 1 FROM delivery_dispositions d WHERE d.session_id=s.session_id AND d.state='terminal') FROM sessions s WHERE s.state!='closed'")
+        .fetch_all(&mut *c).await?;
+    for (session, terminal) in sessions {
+        let clear = if let Some(set) = contained.filter(|set| set.session(&session)) {
+            let pairs: Vec<(String, String)> = sqlx::query_as("SELECT delivery_id,task_id FROM delivery_dispositions WHERE session_id=? AND state!='terminal'")
+                .bind(&session).fetch_all(&mut *c).await?;
+            !pairs.is_empty() && pairs.iter().all(|(delivery, task)| set.delivery(delivery, task))
+        } else {
+            terminal
+        };
+        if !clear {
+            return Err(state::refuse("unresolved-invocation-or-effect"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn invocations_clear_contained(
+    c: &mut SqliteConnection,
+    contained: &crate::native_succession::contained::Contained,
+) -> Result<(), sqlx::Error> {
+    invocations_clear_impl(c, Some(contained)).await
+}
+
+#[allow(dead_code)]
+pub(super) async fn invocations_clear(c: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    invocations_clear_impl(c, None).await
+}
+
 pub(super) async fn retire_leases(
     c: &mut SqliteConnection,
     s: &RecoveryScope,
@@ -19,10 +52,12 @@ pub(super) async fn retire_leases(
     Ok(())
 }
 
-pub(super) async fn invocations_clear(c: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+async fn invocations_clear_impl(
+    c: &mut SqliteConnection,
+    contained: Option<&crate::native_succession::contained::Contained>,
+) -> Result<(), sqlx::Error> {
     for query in [
         "SELECT count(*) FROM matrix_recovery_receipts WHERE state!='dispositioned'",
-        "SELECT count(*) FROM sessions s WHERE s.state!='closed' AND NOT EXISTS(SELECT 1 FROM delivery_dispositions d WHERE d.session_id=s.session_id AND d.state='terminal')",
     ] {
         if sqlx::query_scalar::<_, i64>(query)
             .fetch_one(&mut *c)
@@ -32,6 +67,7 @@ pub(super) async fn invocations_clear(c: &mut SqliteConnection) -> Result<(), sq
             return Err(state::refuse("unresolved-invocation-or-effect"));
         }
     }
+    sessions_clear(c, contained).await?;
     let pids: Vec<i64> =
         sqlx::query_scalar("SELECT child_pid FROM session_owner_bindings WHERE state!='reaped'")
             .fetch_all(c)

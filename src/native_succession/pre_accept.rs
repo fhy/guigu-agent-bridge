@@ -42,20 +42,52 @@ impl Delivery {
 }
 
 pub(crate) async fn read(c: &mut SqliteConnection, owner: &str) -> Result<Option<Delivery>> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM task_admissions WHERE runtime_instance=? AND state='dispatching'",
-    )
-    .bind(owner)
-    .fetch_one(&mut *c)
-    .await?;
+    read_excluding(c, owner, None).await
+}
+
+pub(crate) async fn read_excluding(
+    c: &mut SqliteConnection,
+    owner: &str,
+    post_ack: Option<&super::post_ack::inputs::Inputs>,
+) -> Result<Option<Delivery>> {
+    if let Some(inputs) = post_ack {
+        let identity = &inputs.attempt.identity;
+        if identity.runtime_instance != owner || identity.task_id.is_empty() {
+            return Err(refuse("pre-acceptance-exclusion-owner"));
+        }
+    }
+    let exclude_task = post_ack.map(|inputs| inputs.attempt.identity.task_id.as_str());
+    let count: i64 = match exclude_task {
+        Some(task_id) => {
+            sqlx::query_scalar(
+                "SELECT count(*) FROM task_admissions WHERE runtime_instance=? AND state='dispatching' AND task_id != ?",
+            )
+            .bind(owner)
+            .bind(task_id)
+            .fetch_one(&mut *c)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT count(*) FROM task_admissions WHERE runtime_instance=? AND state='dispatching'",
+            )
+            .bind(owner)
+            .fetch_one(&mut *c)
+            .await?
+        }
+    };
     if count == 0 {
         return Ok(None);
     }
     if count != 1 {
         return Err(refuse("pre-acceptance-count"));
     }
-    let mut p:Delivery=sqlx::query_as("SELECT a.task_id AS task,t.version,a.revision AS admission_revision,d.delivery_id AS delivery,d.attempt,l.resource_key AS resource,l.owner_token AS lease_owner,l.fence,l.expires_at AS expiry,a.reply_room,a.reply_thread_root AS reply_thread,a.reply_event_id AS reply_event,a.render_version FROM task_admissions a JOIN tasks t USING(task_id) JOIN deliveries d USING(task_id) JOIN agents agent ON agent.endpoint_id=d.target_endpoint_id AND agent.endpoint_id=t.to_agent AND agent.transport='acp' JOIN delivery_dispositions x USING(delivery_id) JOIN execution_leases l ON l.task_id=a.task_id WHERE a.runtime_instance=? AND a.state='dispatching' AND d.attempt=1 AND d.acknowledged_at IS NULL AND x.state='prepared' AND x.session_id IS NULL AND x.child_fingerprint IS NULL AND x.reap_status IS NULL AND x.reap_at IS NULL AND l.state='active' AND length(l.owner_token)>0 AND l.fence>0 AND length(a.reply_room)>0 AND length(a.reply_event_id)>0 AND a.render_version='v1' AND (SELECT count(*) FROM deliveries WHERE task_id=a.task_id)=1 AND (SELECT count(*) FROM execution_leases WHERE task_id=a.task_id)=1")
-        .bind(owner).fetch_optional(&mut *c).await?.ok_or_else(||refuse("pre-acceptance-shape"))?;
+    let mut p:Delivery=match exclude_task {
+        Some(task_id) => sqlx::query_as("SELECT a.task_id AS task,t.version,a.revision AS admission_revision,d.delivery_id AS delivery,d.attempt,l.resource_key AS resource,l.owner_token AS lease_owner,l.fence,l.expires_at AS expiry,a.reply_room,a.reply_thread_root AS reply_thread,a.reply_event_id AS reply_event,a.render_version FROM task_admissions a JOIN tasks t USING(task_id) JOIN deliveries d USING(task_id) JOIN agents agent ON agent.endpoint_id=d.target_endpoint_id AND agent.endpoint_id=t.to_agent AND agent.transport='acp' JOIN delivery_dispositions x USING(delivery_id) JOIN execution_leases l ON l.task_id=a.task_id WHERE a.runtime_instance=? AND a.state='dispatching' AND a.task_id != ? AND d.attempt=1 AND d.acknowledged_at IS NULL AND x.state='prepared' AND x.session_id IS NULL AND x.child_fingerprint IS NULL AND x.reap_status IS NULL AND x.reap_at IS NULL AND l.state='active' AND length(l.owner_token)>0 AND l.fence>0 AND length(a.reply_room)>0 AND length(a.reply_event_id)>0 AND a.render_version='v1' AND (SELECT count(*) FROM deliveries WHERE task_id=a.task_id)=1 AND (SELECT count(*) FROM execution_leases WHERE task_id=a.task_id)=1")
+            .bind(owner).bind(task_id).fetch_optional(&mut *c).await?.ok_or_else(||refuse("pre-acceptance-shape"))?,
+        None => sqlx::query_as("SELECT a.task_id AS task,t.version,a.revision AS admission_revision,d.delivery_id AS delivery,d.attempt,l.resource_key AS resource,l.owner_token AS lease_owner,l.fence,l.expires_at AS expiry,a.reply_room,a.reply_thread_root AS reply_thread,a.reply_event_id AS reply_event,a.render_version FROM task_admissions a JOIN tasks t USING(task_id) JOIN deliveries d USING(task_id) JOIN agents agent ON agent.endpoint_id=d.target_endpoint_id AND agent.endpoint_id=t.to_agent AND agent.transport='acp' JOIN delivery_dispositions x USING(delivery_id) JOIN execution_leases l ON l.task_id=a.task_id WHERE a.runtime_instance=? AND a.state='dispatching' AND d.attempt=1 AND d.acknowledged_at IS NULL AND x.state='prepared' AND x.session_id IS NULL AND x.child_fingerprint IS NULL AND x.reap_status IS NULL AND x.reap_at IS NULL AND l.state='active' AND length(l.owner_token)>0 AND l.fence>0 AND length(a.reply_room)>0 AND length(a.reply_event_id)>0 AND a.render_version='v1' AND (SELECT count(*) FROM deliveries WHERE task_id=a.task_id)=1 AND (SELECT count(*) FROM execution_leases WHERE task_id=a.task_id)=1")
+            .bind(owner).fetch_optional(&mut *c).await?.ok_or_else(||refuse("pre-acceptance-shape"))?,
+    };
     for query in [
         "SELECT count(*) FROM task_continuations WHERE task_id=?",
         "SELECT count(*) FROM session_owner_bindings WHERE task_id=?",

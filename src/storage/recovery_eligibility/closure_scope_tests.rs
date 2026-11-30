@@ -176,54 +176,5 @@ async fn shared_closure_missing_and_stale_scope_refuse_before_any_write() {
     assert_eq!(snapshot(&f.pool).await, before);
 }
 
-#[tokio::test]
-async fn existing_deletion_trigger_refuses_recovery_needed_claim_even_with_released_lease() {
-    let f = fixture().await;
-    close(&f, Some(&f.scope)).await.unwrap();
-    let mut tx = writer::begin(&f.pool, Some(&f.scope)).await.unwrap();
-    sqlx::query("INSERT INTO workspace_claims(claim_id,runtime_owner,task_id,canonical_path,path_components_json,owner_fence,revision,state,created_at,updated_at) VALUES('claim','lease-owner',?,'/synthetic','[\"synthetic\"]',4,2,'recovery_needed','t','t')").bind(&f.task).execute(&mut *tx).await.unwrap();
-    let id = writer::text_identity("workspace_claims", "claim").unwrap();
-    writer::inserted(&mut tx, Some(&f.scope), &id)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    let before = snapshot(&f.pool).await;
-    let context = bootstrap_nonadmin(&f.pool, false).await.unwrap();
-    let mut tx = f.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-    let error = super::deletion::record(
-        &mut tx,
-        &context,
-        &id,
-        super::deletion::ReleaseEvidence {
-            owner: "lease-owner",
-            task: &f.task,
-            fence: 4,
-            authority: None,
-        },
-    )
-    .await
-    .unwrap_err();
-    let db = error
-        .as_database_error()
-        .expect("actual SQLite trigger rejection");
-    assert_eq!(db.message(), "offline-recovery-deletion-without-claim");
-    println!(
-        "recovery_needed_deletion=refused sqlite_code={} trigger=offline_recovery_workspace_deletion_requires_live_claim",
-        db.code().unwrap_or_default()
-    );
-    tx.rollback().await.unwrap();
-    assert_eq!(snapshot(&f.pool).await, before);
-    let receipt_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM offline_recovery_workspace_deletions")
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!(receipt_count, 0);
-    let row =
-        sqlx::query("SELECT state,runtime_owner FROM workspace_claims WHERE claim_id='claim'")
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!(row.get::<&str, _>("state"), "recovery_needed");
-    assert_eq!(row.get::<&str, _>("runtime_owner"), "lease-owner");
-}
+#[path = "recovery_deletion_tests.rs"]
+mod recovery_deletion_tests;

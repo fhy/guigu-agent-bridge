@@ -114,6 +114,7 @@ pub enum ReliabilityError {
     QueueFull,
 }
 
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnerHeartbeatOutcome {
     Published,
@@ -916,16 +917,36 @@ impl ReliabilityStore {
         now: &str,
         identity: &crate::acp::AcpAttemptIdentity,
     ) -> Result<bool, ReliabilityError> {
+        let stage = |stage: &str, result: &str, error_category: Option<&str>| {
+            tracing::warn!(
+                stage,
+                result,
+                error_category,
+                task_id = %identity.task_id,
+                delivery_id = %delivery_id,
+                attempt = identity.attempt,
+                owner = %identity.lease_owner,
+                fence = identity.lease_fence,
+                "acp ack writer stage"
+            );
+        };
         if !identity.validate()
             || identity.delivery_id != delivery_id
             || identity.session_digest != SessionOwnerBinding::digest(session_id)
         {
+            stage("validate-identity", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
         }
         let fingerprint = identity
             .serialize()
-            .map_err(|_| ReliabilityError::Malformed)?;
-        let mut tx = writer::begin(&self.pool, self.recovery.as_ref()).await?;
+            .map_err(|_| {
+                stage("serialize-identity", "commit-result-unknown", Some("malformed"));
+                ReliabilityError::Malformed
+            })?;
+        let mut tx = writer::begin(&self.pool, self.recovery.as_ref()).await.map_err(|error| {
+            stage("begin-transaction", "commit-result-unknown", Some("sql"));
+            ReliabilityError::Sql(error)
+        })?;
         // Read the disposition first. A committed exact duplicate is a read-only
         // confirmation: it does not re-check the (now possibly expired) lease and
         // grants no execution authority. Only a prepared disposition takes the
@@ -935,8 +956,15 @@ impl ReliabilityStore {
         )
         .bind(delivery_id)
         .fetch_optional(&mut *tx)
-        .await?;
-        let existing = existing.ok_or(ReliabilityError::Malformed)?;
+        .await
+        .map_err(|error| {
+            stage("read-disposition", "commit-result-unknown", Some("sql"));
+            ReliabilityError::Sql(error)
+        })?;
+        let existing = existing.ok_or_else(|| {
+            stage("read-disposition", "commit-result-unknown", Some("malformed"));
+            ReliabilityError::Malformed
+        })?;
         if existing.0 == "acknowledged" {
             // Committed. A read-only confirmation: verify the persisted
             // session, the non-empty delivery ACK, and the associated fields
@@ -969,11 +997,14 @@ impl ReliabilityStore {
                 || committed.4.is_none()
                 || committed.5 != identity.endpoint_id
             {
+                stage("confirm-existing", "commit-result-unknown", Some("malformed"));
                 return Err(ReliabilityError::Malformed);
             }
+            stage("confirm-existing", "confirmed-existing", None);
             return Ok(true);
         }
         if existing.0 != "prepared" {
+            stage("read-disposition", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
         }
         // First ACK: validate the durable association, admission, the active
@@ -984,12 +1015,20 @@ impl ReliabilityStore {
         )
         .bind(delivery_id)
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(ReliabilityError::Malformed)?;
+        .await
+        .map_err(|error| {
+            stage("validate-association", "commit-result-unknown", Some("sql"));
+            ReliabilityError::Sql(error)
+        })?
+        .ok_or_else(|| {
+            stage("validate-association", "commit-result-unknown", Some("malformed"));
+            ReliabilityError::Malformed
+        })?;
         if delivery_row.try_get::<String, _>("task_id")? != identity.task_id
             || delivery_row.try_get::<i64, _>("attempt")? != identity.attempt
             || delivery_row.try_get::<String, _>("target_endpoint_id")? != identity.endpoint_id
         {
+            stage("validate-association", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
         }
         // Validate the admission runtime instance.
@@ -997,8 +1036,13 @@ impl ReliabilityStore {
             sqlx::query_scalar("SELECT runtime_instance FROM task_admissions WHERE task_id=?")
                 .bind(&identity.task_id)
                 .fetch_optional(&mut *tx)
-                .await?;
+                .await
+                .map_err(|error| {
+                    stage("validate-admission", "commit-result-unknown", Some("sql"));
+                    ReliabilityError::Sql(error)
+                })?;
         if admission.as_deref() != Some(identity.runtime_instance.as_str()) {
+            stage("validate-admission", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
         }
         // The runtime must be live and active, and the generation must be the
@@ -1010,8 +1054,13 @@ impl ReliabilityStore {
         )
         .bind(&identity.runtime_instance)
         .fetch_optional(&mut *tx)
-        .await?;
+        .await
+        .map_err(|error| {
+            stage("validate-runtime", "commit-result-unknown", Some("sql"));
+            ReliabilityError::Sql(error)
+        })?;
         if generation != Some(identity.runtime_generation) {
+            stage("validate-runtime", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
         }
         // The session must be persisted, owned by the delivery's endpoint, and
@@ -1026,37 +1075,79 @@ impl ReliabilityStore {
         .bind(&identity.endpoint_id)
         .bind(&identity.task_id)
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        .map_err(|error| {
+            stage("validate-session", "commit-result-unknown", Some("sql"));
+            ReliabilityError::Sql(error)
+        })?;
         if session_rows != 1 {
+            stage("validate-session", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
         }
         // Validate the exact active unexpired execution lease.
         let lease: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_leases WHERE resource_key=? AND task_id=? AND owner_token=? AND fence=? AND state='active' AND expires_at>?")
             .bind(&identity.resource_key).bind(&identity.task_id).bind(&identity.lease_owner).bind(identity.lease_fence).bind(now)
-            .fetch_one(&mut *tx).await?;
+            .fetch_one(&mut *tx).await
+            .map_err(|error| {
+                stage("validate-lease", "commit-result-unknown", Some("sql"));
+                ReliabilityError::Sql(error)
+            })?;
         if lease != 1 {
+            stage("validate-lease", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
         }
         // Apply the ACK, session and child_fingerprint atomically with lineage.
-        let identity_row = writer::text_identity("deliveries", delivery_id)?;
+        let identity_row = writer::text_identity("deliveries", delivery_id).map_err(|error| {
+            stage("apply-ack", "commit-result-unknown", Some("malformed"));
+            error
+        })?;
         let mutation =
-            writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &identity_row).await?;
+            writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &identity_row).await.map_err(|error| {
+                stage("apply-ack", "commit-result-unknown", Some("sql"));
+                ReliabilityError::Sql(error)
+            })?;
         let delivery = sqlx::query("UPDATE deliveries SET acknowledged_at=? WHERE delivery_id=? AND acknowledged_at IS NULL")
-            .bind(now).bind(delivery_id).execute(&mut *tx).await?;
-        writer::complete_mutation(&mut tx, self.recovery.as_ref(), mutation).await?;
-        let identity_row = writer::text_identity("delivery_dispositions", delivery_id)?;
+            .bind(now).bind(delivery_id).execute(&mut *tx).await
+            .map_err(|error| {
+                stage("apply-ack", "commit-result-unknown", Some("sql"));
+                ReliabilityError::Sql(error)
+            })?;
+        writer::complete_mutation(&mut tx, self.recovery.as_ref(), mutation).await.map_err(|error| {
+            stage("apply-ack", "commit-result-unknown", Some("sql"));
+            ReliabilityError::Sql(error)
+        })?;
+        let identity_row = writer::text_identity("delivery_dispositions", delivery_id).map_err(|error| {
+            stage("apply-ack", "commit-result-unknown", Some("malformed"));
+            error
+        })?;
         let mutation =
-            writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &identity_row).await?;
+            writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &identity_row).await.map_err(|error| {
+                stage("apply-ack", "commit-result-unknown", Some("sql"));
+                ReliabilityError::Sql(error)
+            })?;
         let disposition = sqlx::query("UPDATE delivery_dispositions SET state='acknowledged',session_id=?,child_fingerprint=? WHERE delivery_id=? AND state='prepared'")
-            .bind(session_id).bind(&fingerprint).bind(delivery_id).execute(&mut *tx).await?;
+            .bind(session_id).bind(&fingerprint).bind(delivery_id).execute(&mut *tx).await
+            .map_err(|error| {
+                stage("apply-ack", "commit-result-unknown", Some("sql"));
+                ReliabilityError::Sql(error)
+            })?;
         if delivery.rows_affected() != disposition.rows_affected() {
+            stage("apply-ack", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
         }
-        writer::complete_mutation(&mut tx, self.recovery.as_ref(), mutation).await?;
+        writer::complete_mutation(&mut tx, self.recovery.as_ref(), mutation).await.map_err(|error| {
+            stage("apply-ack", "commit-result-unknown", Some("sql"));
+            ReliabilityError::Sql(error)
+        })?;
         if delivery.rows_affected() == 0 {
+            stage("apply-ack", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
         }
-        tx.commit().await?;
+        tx.commit().await.map_err(|error| {
+            stage("commit", "commit-result-unknown", Some("sql"));
+            ReliabilityError::Sql(error)
+        })?;
+        stage("commit", "committed", None);
         Ok(true)
     }
 
@@ -1375,33 +1466,41 @@ impl ReliabilityStore {
         &self,
         _limit: u32,
     ) -> Result<AdmissionRecovery, ReliabilityError> {
-        let rows=sqlx::query("SELECT a.task_id,a.revision,a.state,r.state AS owner_state,EXISTS(SELECT 1 FROM transport_receipts receipt WHERE receipt.transport='offline-admission-hold' AND receipt.external_event_id=a.task_id AND receipt.task_id=a.task_id AND receipt.receipt_kind='admin' AND receipt.route_kind='unknown-dispatch-hold-v1' AND receipt.state='rejected' AND receipt.result_code='unknown-preserved:'||a.runtime_instance||':'||a.revision) AS explicit_hold FROM task_admissions a LEFT JOIN runtime_instances r ON r.instance_token=a.runtime_instance WHERE a.state!='terminal' ORDER BY a.created_at")
-            .fetch_all(&self.pool).await?;
-        let mut result = AdmissionRecovery {
-            eligible: Vec::new(),
-            covered: Vec::new(),
-            blocked: false,
-        };
-        for row in rows {
-            let task: String = row.try_get("task_id")?;
-            let revision: i64 = row.try_get("revision")?;
-            let state: String = row.try_get("state")?;
-            let owner: Option<String> = row.try_get("owner_state")?;
-            if state == "recovery_needed" {
-                if row.try_get::<bool, _>("explicit_hold")? && owner.as_deref() == Some("stopped") {
-                    result.covered.push(task);
+        let (mut transaction, contained) = super::recovery_eligibility::writer::begin_contained_read(
+            &self.pool, self.recovery.as_ref(),
+        ).await?;
+        let result = async {
+            let rows=sqlx::query("SELECT a.task_id,a.revision,a.state,r.state AS owner_state,EXISTS(SELECT 1 FROM transport_receipts receipt WHERE receipt.transport='offline-admission-hold' AND receipt.external_event_id=a.task_id AND receipt.task_id=a.task_id AND receipt.receipt_kind='admin' AND receipt.route_kind='unknown-dispatch-hold-v1' AND receipt.state='rejected' AND receipt.result_code='unknown-preserved:'||a.runtime_instance||':'||a.revision) AS explicit_hold FROM task_admissions a LEFT JOIN runtime_instances r ON r.instance_token=a.runtime_instance WHERE a.state!='terminal' ORDER BY a.created_at")
+                .fetch_all(&mut *transaction).await?;
+            let mut result = AdmissionRecovery {
+                eligible: Vec::new(),
+                covered: Vec::new(),
+                blocked: false,
+            };
+            for row in rows {
+                let task: String = row.try_get("task_id")?;
+                let revision: i64 = row.try_get("revision")?;
+                let state: String = row.try_get("state")?;
+                let owner: Option<String> = row.try_get("owner_state")?;
+                if state == "recovery_needed" {
+                    if contained.as_ref().is_some_and(|set| set.task(&task))
+                        || (row.try_get::<bool, _>("explicit_hold")? && owner.as_deref() == Some("stopped")) {
+                        result.covered.push(task);
+                    }
+                    continue;
                 }
-                continue;
+                result.covered.push(task.clone());
+                if state == "ready" || (state == "enqueued" && owner.as_deref() == Some("stopped")) {
+                    result.eligible.push((task, revision));
+                } else {
+                    tracing::error!(task_id = %task, stage = "admission-recovery", category = "unresolved-admission", state, revision, owner_state = owner.as_deref().unwrap_or("missing"), replay = false, "startup blocked; preserve unknown work and use exact-scope recovery");
+                    result.blocked = true;
+                }
             }
-            result.covered.push(task.clone());
-            if state == "ready" || (state == "enqueued" && owner.as_deref() == Some("stopped")) {
-                result.eligible.push((task, revision));
-            } else {
-                tracing::error!(task_id = %task, stage = "admission-recovery", category = "unresolved-admission", state, revision, owner_state = owner.as_deref().unwrap_or("missing"), replay = false, "startup blocked; preserve unknown work and use exact-scope recovery");
-                result.blocked = true;
-            }
-        }
-        Ok(result)
+            Ok::<_, ReliabilityError>(result)
+        }.await;
+        transaction.rollback().await?;
+        result
     }
 }
 

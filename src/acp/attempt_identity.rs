@@ -23,7 +23,7 @@ pub(crate) struct LeaseDeliveryIdentity {
 /// acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AcpAttemptIdentity {
-    schema: &'static str,
+    schema: String,
     pub(crate) task_id: String,
     pub(crate) delivery_id: String,
     pub(crate) attempt: i64,
@@ -65,7 +65,7 @@ impl AcpAttemptIdentity {
         domain_inode: i64,
     ) -> Self {
         Self {
-            schema: Self::SCHEMA,
+            schema: Self::SCHEMA.to_owned(),
             task_id,
             delivery_id,
             attempt,
@@ -108,5 +108,178 @@ impl AcpAttemptIdentity {
 
     pub(crate) fn serialize(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
+    }
+}
+
+impl TryFrom<&str> for AcpAttemptIdentity {
+    type Error = &'static str;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        let identity: Self = serde_json::from_str(value).map_err(|_| Self::ERROR)?;
+        if !identity.validate()
+            || identity.child_starttime <= 0
+            || !identity
+                .session_digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Self::ERROR);
+        }
+        Ok(identity)
+    }
+}
+
+impl AcpAttemptIdentity {
+    const ERROR: &'static str = "invalid-acp-attempt-identity";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_identity() -> AcpAttemptIdentity {
+        AcpAttemptIdentity::new(
+            "task-1".to_owned(),
+            "delivery-1".to_owned(),
+            1,
+            "endpoint-1".to_owned(),
+            "a".repeat(64),
+            "runtime-instance-1".to_owned(),
+            1,
+            "resource-1".to_owned(),
+            "lease-owner-1".to_owned(),
+            1,
+            100,
+            1,
+            "boot-1".to_owned(),
+            "exec-fp-1".to_owned(),
+            0,
+            0,
+        )
+    }
+
+    #[test]
+    fn r141_g5_identity_owned_round_trip() {
+        let original = valid_identity();
+        let serialized = original.serialize().expect("serialize");
+        let input = serialized.clone();
+        let decoded = AcpAttemptIdentity::try_from(input.as_str())
+            .expect("owned decode");
+        drop(input);
+        assert_eq!(decoded, original);
+        let reserialized = decoded.serialize().expect("reserialize");
+        assert_eq!(reserialized, serialized);
+    }
+
+    #[test]
+    fn r141_g5_identity_invalid_records() {
+        let err = AcpAttemptIdentity::ERROR;
+
+        // Malformed JSON
+        assert_eq!(
+            AcpAttemptIdentity::try_from("not json"),
+            Err(err)
+        );
+
+        // Wrong schema
+        let mut json = valid_identity().serialize().unwrap();
+        json = json.replace("acp-attempt-identity-v1", "wrong-schema");
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Missing required lease_owner
+        let json = valid_identity().serialize().unwrap();
+        let json = json.replace("\"lease_owner\":\"lease-owner-1\"", "");
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Duplicate schema field
+        let json = valid_identity().serialize().unwrap();
+        let json = json.replace(
+            "\"schema\":\"acp-attempt-identity-v1\"",
+            "\"schema\":\"acp-attempt-identity-v1\",\"schema\":\"acp-attempt-identity-v1\"",
+        );
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Wrong field type (attempt as string)
+        let json = valid_identity().serialize().unwrap();
+        let json = json.replace("\"attempt\":1", "\"attempt\":\"1\"");
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Non-hex 64-byte digest
+        let mut id = valid_identity();
+        id.session_digest = "g".repeat(64);
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Zero child_starttime
+        let mut id = valid_identity();
+        id.child_starttime = 0;
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Negative child_starttime
+        let mut id = valid_identity();
+        id.child_starttime = -1;
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Zero fence
+        let mut id = valid_identity();
+        id.lease_fence = 0;
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Zero generation
+        let mut id = valid_identity();
+        id.runtime_generation = 0;
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Zero attempt
+        let mut id = valid_identity();
+        id.attempt = 0;
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Zero PID
+        let mut id = valid_identity();
+        id.child_pid = 0;
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Empty runtime instance
+        let mut id = valid_identity();
+        id.runtime_instance = String::new();
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Empty lease owner
+        let mut id = valid_identity();
+        id.lease_owner = String::new();
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Empty boot_id
+        let mut id = valid_identity();
+        id.boot_id = String::new();
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Empty executable fingerprint
+        let mut id = valid_identity();
+        id.executable_fingerprint = String::new();
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Negative domain device
+        let mut id = valid_identity();
+        id.domain_device = -1;
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
+
+        // Negative domain inode
+        let mut id = valid_identity();
+        id.domain_inode = -1;
+        let json = id.serialize().unwrap();
+        assert_eq!(AcpAttemptIdentity::try_from(json.as_str()), Err(err));
     }
 }

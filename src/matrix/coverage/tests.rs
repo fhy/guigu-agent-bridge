@@ -33,6 +33,7 @@ fn row() -> Coverage {
         )],
         isolated_projections: vec![],
         pre_accept: None,
+        post_ack: None,
         history: vec![],
         history_hold_owner: false,
     };

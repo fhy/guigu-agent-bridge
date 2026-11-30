@@ -13,6 +13,9 @@ mod cross_tests;
 #[path = "process_environment_tests.rs"]
 mod environment_tests;
 #[cfg(test)]
+#[path = "process_post_ack_tests.rs"]
+mod post_ack_tests;
+#[cfg(test)]
 #[path = "process_tests.rs"]
 mod tests;
 use crate::config::Config;
@@ -119,6 +122,8 @@ pub(crate) struct Exclusion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_metadata:
         Option<crate::storage::recovery_eligibility::writer::succession::stop_metadata::Witness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_ack: Option<crate::acp::AcpAttemptIdentity>,
 }
 
 pub(crate) fn capture(owner: &Owner, config: &Config, path: &Path) -> Result<Exclusion> {
@@ -183,6 +188,7 @@ fn capture_at(proc_root: &Path, owner: &Owner, config: &Config, path: &Path) -> 
         coverage: None,
         decision_config: Some(config.clone()),
         stop_metadata: None,
+        post_ack: None,
     })
 }
 impl Exclusion {
@@ -213,7 +219,57 @@ impl Exclusion {
             coverage: None,
             decision_config: None,
             stop_metadata: None,
+            post_ack: None,
         }
+    }
+    pub(crate) fn bind_post_ack(
+        &mut self,
+        identity: &crate::acp::AcpAttemptIdentity,
+    ) -> Result<()> {
+        self.bind_post_ack_at(identity, Path::new("/proc"))
+    }
+
+    fn bind_post_ack_at(
+        &mut self,
+        identity: &crate::acp::AcpAttemptIdentity,
+        proc_root: &Path,
+    ) -> Result<()> {
+        self.validate_post_ack(identity, proc_root)?;
+        self.post_ack = Some(identity.clone());
+        Ok(())
+    }
+
+    fn validate_post_ack(
+        &self,
+        identity: &crate::acp::AcpAttemptIdentity,
+        proc_root: &Path,
+    ) -> Result<()> {
+        if identity.runtime_instance != self.owner.token
+            || identity.runtime_generation != self.owner.generation
+            || identity.boot_id != self.owner.boot
+        {
+            return Err(refuse("post-ack-binding-owner"));
+        }
+        if identity.child_pid <= 0 || identity.child_starttime <= 0 {
+            return Err(refuse("post-ack-binding-child"));
+        }
+        let boot = self
+            .boot
+            .as_ref()
+            .ok_or_else(|| refuse("post-ack-binding-boot"))?;
+        if !boot.valid_for(&self.owner) {
+            return Err(refuse("post-ack-binding-boot"));
+        }
+        boot.revalidate(proc_root, &self.owner)?;
+        if boot.absence == "same-boot-pid-absent" {
+            let child_path = proc_root.join(identity.child_pid.to_string());
+            match fs::symlink_metadata(&child_path) {
+                Ok(_) => return Err(refuse("post-ack-child-present")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(refuse("post-ack-child-unreadable")),
+            }
+        }
+        Ok(())
     }
     pub(crate) fn revalidate(&self, config: &Config, path: &Path) -> Result<()> {
         self.revalidate_at(Path::new("/proc"), config, path)
@@ -232,6 +288,9 @@ impl Exclusion {
             || current.physical != self.physical
         {
             return Err(refuse("identity-drift"));
+        }
+        if let Some(identity) = &self.post_ack {
+            self.validate_post_ack(identity, proc_root)?;
         }
         Ok(())
     }

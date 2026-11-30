@@ -5,7 +5,7 @@ use super::{
 const TASK: &str = "00000000-0000-4000-8000-000000000001";
 const DELIVERY: &str = "00000000-0000-4000-8000-000000000002";
 // SQL below interpolates only fixed fixture UUIDs and a typed UUID payload; no external input.
-async fn seeded() -> Fixture {
+pub(super) async fn seeded() -> Fixture {
     let f = fixture(false).await;
     let scope = RecoveryScope::new(
         crate::storage::recovery_eligibility::readback_nonadmin(&f.pool, true)

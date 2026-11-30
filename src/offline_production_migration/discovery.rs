@@ -41,7 +41,7 @@ pub(super) fn check(database: &Path) -> io::Result<()> {
 }
 
 fn validate_ledger(rows: &[Vec<String>]) -> io::Result<()> {
-    if rows.is_empty() || rows.len() > 26 {
+    if rows.is_empty() || rows.len() > crate::storage::migration_contract().len() {
         return Err(refused());
     }
     let migrator = super::verification::embedded_through(rows.len() as i64);

@@ -223,7 +223,7 @@ fn validate_snapshot(
                     .map(|byte| format!("{byte:02X}"))
                     .collect::<String>()
             )
-        || value("state")? != encode("active")
+        || ![encode("active"), encode("recovery_needed")].contains(&value("state")?.to_owned())
     {
         return Err(refused());
     }

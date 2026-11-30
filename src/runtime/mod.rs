@@ -1206,15 +1206,35 @@ impl SqliteRuntimeStore {
     }
 
     pub async fn counts_at(&self, now: DateTime<Utc>) -> Result<RuntimeCounts, RuntimeError> {
-        let row=sqlx::query("SELECT (SELECT count(*) FROM execution_leases WHERE state='active') active_leases,(SELECT count(*) FROM execution_leases WHERE state='active' AND expires_at<=?) expired_leases,(SELECT count(*) FROM execution_leases WHERE state='recovery_needed') recovery_leases,(SELECT count(*) FROM task_continuations WHERE state='ready') ready_turns,(SELECT count(*) FROM task_continuations WHERE state='in_flight') in_flight_turns,(SELECT count(*) FROM task_continuations WHERE state='recovery_needed') recovery_turns").bind(ts(now)).fetch_one(&self.pool).await?;
-        Ok(RuntimeCounts {
-            active_leases: count(&row, "active_leases")?,
-            expired_leases: count(&row, "expired_leases")?,
-            recovery_needed_leases: count(&row, "recovery_leases")?,
-            ready_turns: count(&row, "ready_turns")?,
-            in_flight_turns: count(&row, "in_flight_turns")?,
-            recovery_backlog: count(&row, "recovery_turns")?,
-        })
+        let (mut transaction, contained) = crate::storage::recovery_eligibility::writer::begin_contained_read(
+            &self.pool, self.recovery.as_ref(),
+        ).await?;
+        let result = async {
+            let row=sqlx::query("SELECT (SELECT count(*) FROM execution_leases WHERE state='active') active_leases,(SELECT count(*) FROM execution_leases WHERE state='active' AND expires_at<=?) expired_leases,(SELECT count(*) FROM execution_leases WHERE state='recovery_needed') recovery_leases,(SELECT count(*) FROM task_continuations WHERE state='ready') ready_turns,(SELECT count(*) FROM task_continuations WHERE state='in_flight') in_flight_turns").bind(ts(now)).fetch_one(&mut *transaction).await?;
+            let mut recovery_backlog = 0;
+            let mut offset = 0_i64;
+            loop {
+                let tasks = sqlx::query_scalar::<_, String>("SELECT task_id FROM task_continuations WHERE state='recovery_needed' ORDER BY task_id LIMIT 256 OFFSET ?")
+                    .bind(offset).fetch_all(&mut *transaction).await?;
+                for task in &tasks {
+                    if !contained.as_ref().is_some_and(|set| set.task(task)) {
+                        recovery_backlog += 1;
+                    }
+                }
+                if tasks.len() < 256 { break; }
+                offset += 256;
+            }
+            Ok(RuntimeCounts {
+                active_leases: count(&row, "active_leases")?,
+                expired_leases: count(&row, "expired_leases")?,
+                recovery_needed_leases: count(&row, "recovery_leases")?,
+                ready_turns: count(&row, "ready_turns")?,
+                in_flight_turns: count(&row, "in_flight_turns")?,
+                recovery_backlog,
+            })
+        }.await;
+        transaction.rollback().await?;
+        result
     }
 
     pub async fn recovery_snapshot(
@@ -1225,23 +1245,44 @@ impl SqliteRuntimeStore {
         if limit == 0 {
             return Ok(RecoverySnapshot::default());
         }
-        let ready = sqlx::query(
-            "SELECT task_id FROM task_continuations WHERE state='ready' ORDER BY task_id LIMIT ?",
-        )
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await?;
-        let ambiguous=sqlx::query("SELECT DISTINCT c.task_id FROM task_continuations c JOIN execution_leases l ON l.resource_key=c.resource_key WHERE c.state IN ('in_flight','recovery_needed') OR l.state='recovery_needed' OR (l.state='active' AND l.expires_at<=?) ORDER BY c.task_id LIMIT ?").bind(ts(now)).bind(i64::from(limit)).fetch_all(&self.pool).await?;
-        Ok(RecoverySnapshot {
-            ready: ready
-                .iter()
-                .map(|row| parse_id(row, "task_id"))
-                .collect::<Result<_, _>>()?,
-            ambiguous: ambiguous
-                .iter()
-                .map(|row| parse_id(row, "task_id"))
-                .collect::<Result<_, _>>()?,
-        })
+        let (mut transaction, contained) = crate::storage::recovery_eligibility::writer::begin_contained_read(
+            &self.pool, self.recovery.as_ref(),
+        ).await?;
+        let result = async {
+            let ready = sqlx::query(
+                "SELECT task_id FROM task_continuations WHERE state='ready' ORDER BY task_id LIMIT ?",
+            )
+            .bind(i64::from(limit))
+            .fetch_all(&mut *transaction)
+            .await?;
+            let mut ambiguous = Vec::new();
+            let mut offset = 0_i64;
+            let page_size = i64::from(limit.min(256));
+            loop {
+                let rows=sqlx::query("SELECT DISTINCT c.task_id FROM task_continuations c JOIN execution_leases l ON l.resource_key=c.resource_key WHERE c.state IN ('in_flight','recovery_needed') OR l.state='recovery_needed' OR (l.state='active' AND l.expires_at<=?) ORDER BY c.task_id LIMIT ? OFFSET ?").bind(ts(now)).bind(page_size).bind(offset).fetch_all(&mut *transaction).await?;
+                for row in &rows {
+                    let task: String = row.try_get("task_id")?;
+                    if contained.as_ref().is_some_and(|set| set.task(&task)) {
+                        continue;
+                    }
+                    ambiguous.push(parse_id(row, "task_id")?);
+                    if ambiguous.len() == limit as usize { break; }
+                }
+                if ambiguous.len() == limit as usize || rows.len() < page_size as usize {
+                    break;
+                }
+                offset += page_size;
+            }
+            Ok(RecoverySnapshot {
+                ready: ready
+                    .iter()
+                    .map(|row| parse_id(row, "task_id"))
+                    .collect::<Result<_, _>>()?,
+                ambiguous,
+            })
+        }.await;
+        transaction.rollback().await?;
+        result
     }
 }
 

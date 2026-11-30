@@ -195,6 +195,11 @@ fn main() {
             }
             "session/prompt" => {
                 prompt_counter += 1;
+                if scenario == "basic" && let Some(path) = &marker {
+                    std::fs::OpenOptions::new().create(true).append(true).open(path)
+                        .and_then(|mut file| file.write_all(b"prompt\n"))
+                        .expect("basic prompt audit append");
+                }
                 if scenario == "crash-prompt-once"
                     && let Some(path) = &marker
                 {

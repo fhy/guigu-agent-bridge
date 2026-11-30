@@ -174,3 +174,50 @@ fn native_succession_physical_config_inode_and_content_drift_refuse() {
     symlink("/dev/null", &path).unwrap();
     assert!(Physical::capture(&path, true).is_err());
 }
+
+pub(super) fn post_ack_identity(old: &Owner) -> crate::acp::AcpAttemptIdentity {
+    crate::acp::AcpAttemptIdentity::new(
+        "task".into(),
+        "delivery".into(),
+        1,
+        "endpoint".into(),
+        "a".repeat(64),
+        old.token.clone(),
+        old.generation,
+        "resource".into(),
+        "lease".into(),
+        1,
+        20,
+        110,
+        old.boot.clone(),
+        "executable".into(),
+        0,
+        0,
+    )
+}
+
+#[test]
+fn r141_g10a_invalid_boot_binding() {
+    let root = fixture();
+    let old = owner();
+    let identity = post_ack_identity(&old);
+    assert!(identity.validate());
+    let mut exclusion = Exclusion::modeled(old.clone());
+    exclusion.boot = Some(BootObservation {
+        current: old.boot.clone(),
+        absence: "invalid".into(),
+    });
+    assert!(matches!(
+        exclusion.bind_post_ack_at(&identity, root.path()),
+        Err(sqlx::Error::Protocol(reason)) if reason == "native-succession/post-ack-binding-boot"
+    ));
+    assert!(exclusion.post_ack.is_none());
+
+    exclusion.boot = Some(owner_absent(root.path(), &old).unwrap());
+    fs::remove_file(root.path().join("sys/kernel/random/boot_id")).unwrap();
+    assert!(matches!(
+        exclusion.bind_post_ack_at(&identity, root.path()),
+        Err(sqlx::Error::Protocol(reason)) if reason == "native-succession/boot-unavailable"
+    ));
+    assert!(exclusion.post_ack.is_none());
+}

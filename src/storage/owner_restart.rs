@@ -1,4 +1,5 @@
 use super::*;
+use crate::native_succession::contained::Contained;
 use crate::storage::recovery_eligibility::writer;
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,22 @@ pub(crate) struct ControlledStop {
 pub(crate) async fn restart_eligible(
     connection: &mut sqlx::SqliteConnection,
     token: &str,
+) -> Result<bool, sqlx::Error> {
+    restart_eligible_impl(connection, token, None).await
+}
+
+pub(crate) async fn restart_eligible_contained(
+    connection: &mut sqlx::SqliteConnection,
+    token: &str,
+    contained: &Contained,
+) -> Result<bool, sqlx::Error> {
+    restart_eligible_impl(connection, token, Some(contained)).await
+}
+
+async fn restart_eligible_impl(
+    connection: &mut sqlx::SqliteConnection,
+    token: &str,
+    contained: Option<&Contained>,
 ) -> Result<bool, sqlx::Error> {
     if sqlx::query_scalar::<_, i64>(
         "SELECT count(*) FROM runtime_owner_evidence WHERE instance_token=? AND is_current=1",
@@ -64,7 +81,17 @@ pub(crate) async fn restart_eligible(
             .await?;
     Ok(total == revision
         && chain == (revision, 1, revision, 0)
-        && guards::work_clear(connection).await?)
+        && work_clear(connection, contained).await?)
+}
+
+async fn work_clear(
+    connection: &mut sqlx::SqliteConnection,
+    contained: Option<&Contained>,
+) -> Result<bool, sqlx::Error> {
+    match contained {
+        Some(contained) => guards::work_clear_contained(connection, contained).await,
+        None => guards::work_clear(connection).await,
+    }
 }
 
 pub(crate) async fn bootstrap_evidence(
@@ -123,11 +150,16 @@ impl ReliabilityStore {
         }
         let fingerprint = self.runtime_fingerprint().await?;
         let mut transaction = writer::begin(&self.pool, self.recovery.as_ref()).await?;
-        if restart_eligible(&mut transaction, token).await? {
+        let contained = writer::contained_for_scope(&mut transaction, self.recovery.as_ref()).await?;
+        let eligible = match &contained {
+            Some(contained) => restart_eligible_contained(&mut transaction, token, contained).await?,
+            None => restart_eligible(&mut transaction, token).await?,
+        };
+        if eligible {
             return Ok(true);
         }
         let Some(record) = self
-            .prepare_controlled_stop(&mut transaction, token, now, evidence, joined, &fingerprint)
+            .prepare_controlled_stop_impl(&mut transaction, token, now, evidence, joined, &fingerprint, contained.as_ref())
             .await?
         else {
             return Ok(false);
@@ -164,6 +196,21 @@ impl ReliabilityStore {
         joined: &crate::acp::JoinedChildren,
         fingerprint: &str,
     ) -> Result<Option<ControlledStop>, ReliabilityError> {
+        self.prepare_controlled_stop_impl(connection, token, now, evidence, joined, fingerprint, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_controlled_stop_impl(
+        &self,
+        connection: &mut sqlx::SqliteConnection,
+        token: &str,
+        now: &str,
+        evidence: &RuntimeOwnerEvidence,
+        joined: &crate::acp::JoinedChildren,
+        fingerprint: &str,
+        contained: Option<&Contained>,
+    ) -> Result<Option<ControlledStop>, ReliabilityError> {
         let (generation, epoch) = joined.identity();
         if generation != token || epoch <= 0 || evidence.pid != i64::from(std::process::id()) {
             return Ok(None);
@@ -176,7 +223,7 @@ impl ReliabilityStore {
             Some("current-evidence-count")
         } else if !self.matches_clock(&row, fingerprint, now, evidence) {
             Some("owner-identity-or-clock")
-        } else if !guards::work_clear(connection).await? {
+        } else if !work_clear(connection, contained).await? {
             Some("unresolved-work")
         } else if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runtime_instances WHERE instance_token!=? AND state IN ('active','stopping')")
             .bind(token).fetch_one(&mut *connection).await? != 0 {

@@ -12,6 +12,9 @@ mod support;
 use support::*;
 use tracing::instrument::WithSubscriber;
 
+#[path = "r141_application_acceptance.rs"]
+mod acceptance;
+
 /// Child: runs only when launched by the parent transient unit (R141_FAULT_ROOT set).
 /// Starts the first-generation AppRuntime on the shared root/config, installs the
 /// finalization fault, writes a ready marker with its PID, follows the
@@ -25,6 +28,7 @@ async fn r141_fault_child() {
         return;
     };
     let server = std::env::var("R141_FAULT_SERVER").unwrap();
+    let mode = std::env::var("R141_FAULT_MODE").unwrap_or_else(|_| "finalize".to_owned());
     let root = std::path::Path::new(&root);
     let capture = crate::test_diagnostics::Capture::default();
     let _ = tracing::subscriber::set_global_default(capture.subscriber());
@@ -32,7 +36,7 @@ async fn r141_fault_child() {
     // 1. Start the first-generation AppRuntime on the shared root/config.
     let runtime = crate::app::AppRuntime::start_with_config_and_a2a_faults(
         root.join("bridge.toml"),
-        config_at(root, &server),
+        acceptance::config_for(root, &server, &mode),
         std::sync::Arc::new(crate::a2a::NoFault),
     )
     .with_subscriber(capture.subscriber())
@@ -52,47 +56,120 @@ async fn r141_fault_child() {
     let pool = runtime.test_storage_pool();
     watermark(&pool, "C").await;
 
-    // 2. Install the finalization-fault trigger (running -> terminal blocked).
-    sqlx::query(
-        "CREATE TRIGGER r141_block_finalize BEFORE UPDATE ON task_admissions \
-         WHEN OLD.state = 'running' \
-         BEGIN SELECT RAISE(ABORT, 'r141-test-finalize-fault'); END",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    // 2. Install the selected fault trigger (constant SQL branches).
+    //    finalize: block the running -> terminal admission update.
+    //    continuation: block the post-ACK continuation INSERT.
+    if mode == "continuation" {
+        sqlx::query(
+            "CREATE TRIGGER r141_block_continuation BEFORE INSERT ON task_continuations \
+             BEGIN SELECT RAISE(ABORT, 'r141-test-continuation-fault'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    } else {
+        sqlx::query(
+            "CREATE TRIGGER r141_block_finalize BEFORE UPDATE ON task_admissions \
+             WHEN OLD.state = 'running' \
+             BEGIN SELECT RAISE(ABORT, 'r141-test-finalize-fault'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
 
     // 3. Write the ready marker with the child PID under the disposable root.
     let pid = std::process::id();
     std::fs::write(root.join("r141-child-ready"), format!("pid={pid}\n")).unwrap();
-    eprintln!("R141 child ready pid={pid}");
+    eprintln!("R141 child ready pid={pid} mode={mode}");
 
-    // 4. Wait for the task to reach 'running' (the parent submits it via the Stream).
-    tokio::time::timeout(Duration::from_secs(60), async {
+    if mode == "continuation" {
+        // 4c. Bounded 60s wait for BOTH the committed delivery ACK with its
+        //     identity AND the correlated continuation-setup failure log line.
+        //     Break only when both are observed in the same loop iteration.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut ack_observed = false;
+        let mut delivery_id = String::new();
+        let mut identity_schema = String::new();
+        let mut identity_delivery = String::new();
+        let mut log_line_ok = false;
         loop {
-            let state: Option<String> = sqlx::query_scalar(
-                "SELECT state FROM task_admissions WHERE state = 'running' LIMIT 1",
+            // Query the durable ACK: deliveries JOIN delivery_dispositions,
+            // requiring a nonempty acknowledged_at and a parseable identity
+            // whose delivery_id matches the row.
+            let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+                "SELECT d.delivery_id, d.acknowledged_at, dd.child_fingerprint \
+                 FROM deliveries d JOIN delivery_dispositions dd USING(delivery_id) \
+                 WHERE d.acknowledged_at IS NOT NULL AND d.acknowledged_at != '' \
+                   AND dd.child_fingerprint IS NOT NULL LIMIT 1",
             )
             .fetch_optional(&pool)
             .await
             .unwrap();
-            if state.as_deref() == Some("running") {
+            if let Some((did, _ack_at, fp)) = row {
+                if let Some(fp) = fp {
+                    if let Ok(identity) = serde_json::from_str::<serde_json::Value>(&fp) {
+                        let schema = identity["schema"].as_str().unwrap_or_default().to_owned();
+                        let id_delivery = identity["delivery_id"].as_str().unwrap_or_default().to_owned();
+                        if schema == "acp-attempt-identity-v1" && id_delivery == did {
+                            delivery_id = did;
+                            identity_schema = schema;
+                            identity_delivery = id_delivery;
+                            ack_observed = true;
+                        }
+                    }
+                }
+            }
+            // In the SAME loop, check the capture for the correlated log line.
+            if ack_observed {
+                let output = capture.output();
+                let has_line = output.lines().any(|line| {
+                    line.contains("stage=\"continuation-setup\"")
+                        && line.contains("acknowledged=true")
+                        && line.contains(&delivery_id)
+                });
+                if has_line {
+                    log_line_ok = true;
+                    break;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    })
-    .await
-    .expect("child task should reach running");
-
-    // 5. Wait for the finalize to fail (grace period), then confirm still 'running'.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let state: Option<String> =
-        sqlx::query_scalar("SELECT state FROM task_admissions WHERE state = 'running' LIMIT 1")
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
-    eprintln!("R141 child: running={state:?}");
+        eprintln!(
+            "R141 child continuation: ack_observed={ack_observed} delivery_id={delivery_id} \
+             identity_schema={identity_schema} identity_delivery={identity_delivery} \
+             log_line_ok={log_line_ok}"
+        );
+        if !ack_observed || !log_line_ok {
+            // Deadline failure: print actual observations, attempt owned runtime
+            // shutdown with the trigger retained, record the result, then fail.
+            eprintln!(
+                "R141 child continuation deadline: ack_observed={ack_observed} \
+                 log_line_ok={log_line_ok} delivery_id={delivery_id}"
+            );
+            drop(pool);
+            let shutdown_result = runtime.shutdown().await;
+            eprintln!("R141 child continuation deadline shutdown: {shutdown_result:?}");
+            eprintln!("R141 child capture:\n{}", capture.output());
+            panic!(
+                "continuation deadline: ack_observed={ack_observed} log_line_ok={log_line_ok}"
+            );
+        }
+        // Success: fall through to the shared shutdown/exit86 code below.
+    } else {
+        let observed = acceptance::post_prompt::observed_fault(&pool, root, &capture).await;
+        if let Err(error) = observed {
+            eprintln!("G16 child observation failed: {error}\n{}", capture.output());
+            acceptance::diagnostics(&pool).await;
+            drop(pool);
+            let shutdown = runtime.shutdown().await;
+            eprintln!("G16 failed observation shutdown={shutdown:?}");
+            panic!("G16 post-prompt observation: {error}");
+        }
+    }
 
     // 6. Attempt shutdown (expected to fail with RequiredOwner event-write).
     drop(pool);
@@ -223,17 +300,46 @@ async fn g2_snapshot(pool: &sqlx::SqlitePool, task_id: &str, label: &str) {
     eprintln!("=== R141 G2 snapshot [{label}] end ===");
 }
 
-/// Parent: drives the real process-restart regression.
+/// Parent: drives the real process-restart regression (finalization fault).
 #[tokio::test]
 async fn r141_post_ack_sql_fault_restart_new_task_completes_no_replay() {
+    // Keep the large shared application future out of Tokio's inline test wrapper.
+    Box::pin(run_fault_restart("finalize", 0)).await;
+}
+
+/// G4a: the same real process-restart regression, but the child faults the
+/// post-ACK continuation INSERT instead of the admission finalization.
+#[tokio::test]
+async fn r141_g4_continuation_sql_fault_restart_new_task() {
+    run_fault_restart("continuation", 0).await;
+}
+
+#[tokio::test]
+async fn r141_g16r1_authenticated_prepared_recovery() {
+    Box::pin(run_fault_restart("finalize", 1)).await;
+}
+
+#[tokio::test]
+async fn r141_g16r1_finished_retry_is_readonly() {
+    Box::pin(run_fault_restart("finalize", 2)).await;
+}
+
+/// Shared parent body for the real process-restart regression. `mode` selects
+/// the child's fault trigger: "finalize" (admission running -> terminal) or
+/// "continuation" (post-ACK continuation INSERT).
+async fn run_fault_restart(mode: &str, focused: u8) {
     let capture = crate::test_diagnostics::Capture::default();
     let _ = tracing::subscriber::set_global_default(capture.subscriber());
 
     // 1. Prepare the fixture; the parent retains the fresh Fixture, MockServer and Stream.
     let (f, server, stream) = prepare().await;
 
+    std::fs::write(f.root.path().join("g15-prompts"), "").unwrap();
+    let pair = acceptance::pair(f.root.path(), &server.uri(), mode).unwrap();
     // 2. Launch the first-generation AppRuntime in a separate transient child process.
     let unit = format!("r141-fault-{}", uuid::Uuid::now_v7());
+    let _unit_cleanup = acceptance::UnitCleanup(unit.clone());
+    eprintln!("G15 owned unit={unit} fixture={}", f.root.path().display());
     let mut child = tokio::process::Command::new("systemd-run")
         .args(["--user", "--wait", "--pipe", "--collect", "--unit", &unit])
         .arg("--property=RuntimeMaxSec=180")
@@ -242,6 +348,7 @@ async fn r141_post_ack_sql_fault_restart_new_task_completes_no_replay() {
             f.root.path().display()
         ))
         .arg(format!("--setenv=R141_FAULT_SERVER={}", server.uri()))
+        .arg(format!("--setenv=R141_FAULT_MODE={mode}"))
         .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -349,8 +456,19 @@ async fn r141_post_ack_sql_fault_restart_new_task_completes_no_replay() {
         "child PID {child_pid} must be absent (process exited)"
     );
 
-    // 7. Only now remove the injected trigger.
-    sqlx::query("DROP TRIGGER r141_block_finalize")
+    // 7. Only now remove the selected injected trigger.
+    assert_eq!(acceptance::pair(f.root.path(), &server.uri(), mode).unwrap(), pair);
+    let original = Some(acceptance::before_restart(&pool, f.root.path(), &server, mode).await.unwrap());
+    if focused != 0 {
+        acceptance::prepared_tests::before(&pool, f.root.path(),
+            &acceptance::config_for(f.root.path(), &server.uri(), mode), focused == 2).await.unwrap();
+    }
+    let drop_sql = if mode == "continuation" {
+        "DROP TRIGGER r141_block_continuation"
+    } else {
+        "DROP TRIGGER r141_block_finalize"
+    };
+    sqlx::query(drop_sql)
         .execute(&pool)
         .await
         .unwrap();
@@ -371,12 +489,13 @@ async fn r141_post_ack_sql_fault_restart_new_task_completes_no_replay() {
         .unwrap();
     g2_snapshot(&pool, &g2_task_id, "pre-restart").await;
     pool.close().await;
+    drop(pool);
 
     // 9. Second startup with the D1 unconditional log capture.
     let capture2 = crate::test_diagnostics::Capture::default();
     let result2 = crate::app::AppRuntime::start_with_config_and_a2a_faults(
         f.root.path().join("bridge.toml"),
-        config(&f, &server),
+        acceptance::config_for(f.root.path(), &server.uri(), mode),
         std::sync::Arc::new(crate::a2a::NoFault),
     )
     .with_subscriber(capture2.subscriber())
@@ -405,9 +524,19 @@ async fn r141_post_ack_sql_fault_restart_new_task_completes_no_replay() {
             "R141 second runtime held in RecoveryBlocked at return; shutting down without new work"
         );
         g2_snapshot(&pool2, &g2_task_id, "post-refusal").await;
+        acceptance::diagnostics(&pool2).await;
+        eprintln!("G16 refusal outputs={:?}", acceptance::post_prompt::output_facts(&pool2, &g2_task_id).await);
         pool2.close().await;
+        drop(pool2);
         let shutdown_result2 = runtime2.shutdown().await;
         eprintln!("R141 second runtime shutdown (held): {shutdown_result2:?}");
+        {
+            let root = f.root.path().to_path_buf();
+            drop(server);
+            drop(f);
+            assert!(!root.exists(), "G15 held fixture removed");
+            eprintln!("G15 cleanup: held runtime shutdown attempted, pool/listener closed, fixture removed");
+        }
         assert_eq!(
             initial_health.readiness,
             crate::runtime::Readiness::Ready,
@@ -439,6 +568,23 @@ async fn r141_post_ack_sql_fault_restart_new_task_completes_no_replay() {
             crate::runtime::Readiness::Ready,
             "app must be Ready after restart"
         );
+
+        if let Some(original) = original {
+            drop(pool2);
+            let result = if focused != 0 {
+                acceptance::prepared_tests::complete(&f, runtime2, original).await
+            } else {
+                acceptance::complete(&f, &server, &stream, runtime2, original, mode).await
+            };
+            eprintln!("G15 runtime2 final capture:\n{}", capture2.output());
+            let root = f.root.path().to_path_buf();
+            drop(server);
+            drop(f);
+            assert!(!root.exists(), "G15 disposable fixture removed");
+            eprintln!("G15 cleanup: runtimes shut down, pool/listener closed, fixture removed");
+            result.unwrap();
+            return;
+        }
 
         // Submit a new independent task.
         *stream.0.lock().unwrap() = (
@@ -594,73 +740,6 @@ async fn r141_g3_ordinary_leased_ack_identity_two_tasks_same_session() {
     drop(pool);
     runtime.shutdown().await.unwrap();
     println!("R141 G3: ordinary leased ACK identity persisted for two tasks on one session");
-}
-
-/// G3a-R1: the dispatcher's first-error sanitized log is emitted when the
-/// leased ACK fails. A SQL fault on the disposition update triggers the
-/// failure through the full runtime path; the log must be captured and must
-/// not leak the nested sqlx error.
-#[tokio::test]
-async fn r141_g3_ack_first_error_sanitized_log() {
-    let capture = crate::test_diagnostics::Capture::default();
-    let _ = tracing::subscriber::set_global_default(capture.subscriber());
-    let (f, server, stream) = prepare().await;
-    let runtime = start(&f, &server).await;
-    let pool = runtime.test_storage_pool();
-
-    // Fault the ACK: any attempt to set the disposition to 'acknowledged'
-    // aborts, so the dispatcher's first-error path is exercised.
-    sqlx::query(
-        "CREATE TRIGGER g3_ack_fault BEFORE UPDATE ON delivery_dispositions \
-         WHEN NEW.state = 'acknowledged' \
-         BEGIN SELECT RAISE(ABORT, 'g3-test-ack-fault'); END",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    // Send a task; the ACK will fail and the sanitized log will be emitted.
-    *stream.0.lock().unwrap() = (
-        "D".into(),
-        vec![event("$g3-ack-fault", "complete a test task")],
-    );
-
-    // Wait for the sanitized first-error log to appear in the capture.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let output = capture.output();
-            if output.contains("acp delivery acknowledgement first error (sanitized)") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("sanitized first-error log must be emitted");
-
-    let output = capture.output();
-    assert!(
-        output.contains("acp delivery acknowledgement first error (sanitized)"),
-        "the sanitized first-error log must be emitted"
-    );
-    // The log must carry the delivery id and attempt (sanitized fields).
-    assert!(
-        output.contains("delivery_id="),
-        "the log must carry the delivery id"
-    );
-    assert!(
-        output.contains("attempt="),
-        "the log must carry the attempt"
-    );
-    // The nested sqlx error must never leak into the log.
-    assert!(
-        !output.contains("g3-test-ack-fault"),
-        "the nested sqlx error must not leak into the sanitized log"
-    );
-
-    drop(pool);
-    runtime.shutdown().await.unwrap();
-    println!("R141 G3a-R1: sanitized first-error log emitted on ACK failure");
 }
 
 /// Build a valid `acp-attempt-identity-v1` descriptor for the writer tests. The
@@ -943,6 +1022,8 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
     assert!(g3_acknowledged_at(&pool, "delivery-2").await.is_none());
 
     // delivery-3: a SQL fault during the disposition update rolls back the ACK.
+    // Per-future Capture verifies the stage diagnostics: the log must record
+    // the stage, the sanitized error category, and the commit result.
     sqlx::query("CREATE TRIGGER g3_fault BEFORE UPDATE ON delivery_dispositions WHEN NEW.delivery_id='delivery-3' BEGIN SELECT RAISE(ABORT, 'g3-test-fault'); END")
         .execute(&pool)
         .await
@@ -957,12 +1038,62 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
         1,
         "session-3",
     );
+    let capture = crate::test_diagnostics::Capture::default();
+    let ack_result = tracing::subscriber::with_default(capture.subscriber(), || {
+        Box::pin(async {
+            store
+                .acknowledge_delivery_with_attempt_identity("delivery-3", "session-3", &now, &identity3)
+                .await
+        })
+    });
     assert!(
-        store
-            .acknowledge_delivery_with_attempt_identity("delivery-3", "session-3", &now, &identity3)
-            .await
-            .is_err(),
+        ack_result.await.is_err(),
         "SQL fault must fail the acknowledgement"
+    );
+    let output = capture.output();
+    // The stage diagnostics must record the apply-ack stage, the sql error
+    // category, and the commit-result-unknown result.
+    assert!(
+        output.contains("acp ack writer stage"),
+        "the stage diagnostics log must be emitted"
+    );
+    assert!(
+        output.contains("stage=\"apply-ack\""),
+        "the log must record the apply-ack stage"
+    );
+    assert!(
+        output.contains("error_category=\"sql\""),
+        "the log must record the sanitized sql error category"
+    );
+    assert!(
+        output.contains("result=\"commit-result-unknown\""),
+        "the log must record the commit-result-unknown result"
+    );
+    // The log must carry the task, delivery, attempt, owner, and fence.
+    assert!(
+        output.contains("task_id=\"task-3\""),
+        "the log must carry the task id"
+    );
+    assert!(
+        output.contains("delivery_id=\"delivery-3\""),
+        "the log must carry the delivery id"
+    );
+    assert!(
+        output.contains("attempt=1"),
+        "the log must carry the attempt"
+    );
+    assert!(
+        output.contains("owner="),
+        "the log must carry the lease owner"
+    );
+    assert!(
+        output.contains("fence=1"),
+        "the log must carry the lease fence"
+    );
+    // The nested sqlx error must never leak into the log.
+    assert!(
+        !output.contains("g3-test-fault"),
+        "the nested sqlx error must not leak into the stage diagnostics"
     );
     let (state, _session, fingerprint) = g3_disposition(&pool, "delivery-3").await;
     assert_eq!(

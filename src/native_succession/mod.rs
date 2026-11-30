@@ -1,6 +1,7 @@
 //! Restricted native succession before ordinary runtime admission.
 //! An ignored response may be completed atomically; uncertain work remains held.
-mod history;
+pub(crate) mod contained;
+pub(crate) mod history;
 #[cfg(test)]
 mod history_atomic_tests;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod history_fixture;
 mod history_runtime;
 #[cfg(test)]
 mod history_tests;
+pub(crate) mod post_ack;
 pub(crate) mod pre_accept;
 pub(crate) mod process;
 pub(crate) mod projections;
@@ -45,17 +47,28 @@ pub(crate) async fn attempt_with_archive(
     if !config.transports.matrix.enabled {
         return Ok(false);
     }
-    let mut connection = pool.acquire().await?;
-    let Some(expected) = state::read(&mut connection).await? else {
+    let selected = {
+        let mut tx = pool.begin().await?;
+        let result = state::read(&mut tx).await;
+        tx.rollback().await?;
+        result?
+    };
+    let Some(expected) = selected else {
         return Ok(false);
     };
-    drop(connection);
     if let Some(delivery) = &expected.pre_accept {
         pre_accept::config_covers(delivery, config)?;
+    }
+    if let Some(inputs) = &expected.post_ack {
+        post_ack::config_covers(inputs, config)?;
     }
     let guard = Guard::acquire(&config.bridge.database, path, "reconcile")
         .map_err(|_| state::refuse("admission-lock"))?;
     let mut proof = process::capture(&expected.owner, config, path)?;
+    if let Some(inputs) = &expected.post_ack {
+        proof.bind_post_ack(&inputs.attempt.identity)?;
+        Box::pin(recover_output(pool, config, path, &expected, &proof, &guard)).await?;
+    }
     if let Some(archive) = archive {
         let mut c = pool.acquire().await?;
         proof.stop_metadata = Some(stop_recovery::witness(&mut c, archive, &expected).await?);
@@ -102,6 +115,31 @@ pub(crate) async fn attempt_with_archive(
         outcome?;
         Err(state::refuse("publication-not-confirmed"))
     }
+}
+
+async fn recover_output(
+    pool: &SqlitePool, config: &Config, path: &Path, expected: &state::State,
+    proof: &process::Exclusion, guard: &Guard,
+) -> Result<(), sqlx::Error> {
+    use crate::storage::recovery_eligibility::{EffectDomain, EligibilityContext, RecoveryScope};
+    if proof.owner != expected.owner || proof.post_ack.as_ref() != expected.post_ack.as_ref().map(|i| &i.attempt.identity)
+        || !proof.boot.as_ref().is_some_and(|boot| boot.valid_for(&expected.owner))
+    { return Err(state::refuse("output-proof")); }
+    let policy = crate::acp::output_policy::DurableOutputPolicy::derive(&config.bridge.database, config.runtime.max_output_bytes)
+        .map_err(|_| state::refuse("output-policy"))?;
+    let context = EligibilityContext::NonAdmin { generation: expected.native_generation.clone(), revision: expected.revision,
+        matrix_enabled: true, matrix_operation: Some(expected.operation.clone()) };
+    let store = crate::storage::OutputSpoolStore::new_scoped(pool.clone(), policy.process_quota_bytes,
+        Some(RecoveryScope::new(context, EffectDomain::Local, None)))
+        .map_err(|_| state::refuse("output-store"))?;
+    crate::acp::output::DurableOutputSpool::new(policy, store).recover_native(expected, proof, || {
+        guard.revalidate().map_err(|_| state::refuse("admission-drift"))?;
+        proof.revalidate(config, path)
+    }).await.map_err(|error| {
+        tracing::warn!(phase="native-output-recovery", error=?error, "authenticated output recovery refused");
+        state::refuse("output-recovery")
+    })?;
+    Ok(())
 }
 
 async fn collect_payloads(
