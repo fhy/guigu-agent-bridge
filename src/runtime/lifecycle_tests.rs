@@ -973,8 +973,7 @@ async fn f4_production_finalize_delivery_failure_terminalizes_once() {
     pool.close().await;
 }
 
-#[tokio::test]
-async fn f6_p4_production_supervisor_cancel_reap_branches() {
+pub(crate) async fn g17_cancellation_reap_controls() {
     let (root, pool) = mechanism_diagnostic_fixture().await;
     let endpoint = derive_endpoint_id("worker");
     let (task, delivery) = insert_production_task(&pool, endpoint, "f6 p4 uncertain", false).await;
@@ -1076,6 +1075,86 @@ async fn f6_p4_production_supervisor_cancel_reap_branches() {
     assert_eq!(terminal.4, "terminal");
     assert_eq!(terminal.5, "terminal");
     leased.shutdown().await;
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn f6_p4_production_supervisor_cancel_reap_branches() {
+    g17_cancellation_reap_controls().await;
+}
+
+pub(crate) async fn g17_stale_owner_successor_controls() {
+    let (root, pool) = mechanism_diagnostic_fixture().await;
+    let endpoint = derive_endpoint_id("worker");
+    let (store1, _, lease1, claimed1) = prepare(&pool, root.path(), endpoint).await;
+    let resource = lease1.resource.to_string();
+    let old_owner = lease1.owner.to_string();
+    let old_fence = lease1.fence;
+    store1
+        .release(&lease1, ReleaseDisposition::Released, Utc::now())
+        .await
+        .unwrap();
+
+    let (store2, _, lease2, _) = prepare(&pool, root.path(), endpoint).await;
+    assert_eq!(lease2.resource.to_string(), resource);
+    assert_ne!(lease2.owner.to_string(), old_owner);
+    assert!(lease2.fence > old_fence);
+    let successor_before: (String, i64, String) = sqlx::query_as(
+        "SELECT state,fence,owner_token FROM execution_leases WHERE resource_key=?",
+    )
+    .bind(&resource)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let workspaces_before: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT task_id,runtime_owner,owner_fence FROM workspace_claims WHERE state='active'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        store1
+            .release(&lease1, ReleaseDisposition::Released, Utc::now())
+            .await,
+        Err(RuntimeError::Fenced)
+    ));
+    assert!(matches!(
+        store1
+            .finish_with_generation(
+                &lease1,
+                claimed1.revision,
+                &claimed1.runtime_generation,
+                ContinuationState::RecoveryNeeded,
+                0,
+                Utc::now(),
+            )
+            .await,
+        Err(RuntimeError::Fenced)
+    ));
+    let successor_after: (String, i64, String) = sqlx::query_as(
+        "SELECT state,fence,owner_token FROM execution_leases WHERE resource_key=?",
+    )
+    .bind(&resource)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let workspaces_after: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT task_id,runtime_owner,owner_fence FROM workspace_claims WHERE state='active'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(successor_after, successor_before);
+    assert_eq!(workspaces_after, workspaces_before);
+    assert_eq!(successor_after.0, "active");
+    assert_eq!(successor_after.1, i64::try_from(lease2.fence).unwrap());
+    assert_eq!(successor_after.2, lease2.owner.to_string());
+
+    store2
+        .release(&lease2, ReleaseDisposition::Released, Utc::now())
+        .await
+        .unwrap();
     pool.close().await;
 }
 

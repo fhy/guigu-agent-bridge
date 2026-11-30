@@ -338,6 +338,17 @@ async fn r141_g17r1_setup_renewal_restart_no_replay() {
     Box::pin(run_fault_restart("renew-setup", 0)).await;
 }
 
+#[tokio::test]
+async fn r141_g17_cancellation_uncertain_reap_and_capability() {
+    crate::runtime::lifecycle_tests::g17_cancellation_reap_controls().await;
+}
+
+#[tokio::test]
+async fn r141_g17_stale_successor_and_ack_negative_controls() {
+    crate::runtime::lifecycle_tests::g17_stale_owner_successor_controls().await;
+    g3_ack_identity_sql_fault_rollback_and_conflict().await;
+}
+
 /// Shared parent body for the real process-restart regression. `mode` selects
 /// the child's fault trigger: "finalize" (admission running -> terminal) or
 /// "continuation" (post-ACK continuation INSERT).
@@ -824,6 +835,10 @@ async fn g3_acknowledged_at(pool: &sqlx::SqlitePool, delivery_id: &str) -> Optio
 /// a SQL fault.
 #[tokio::test]
 async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
+    g3_ack_identity_sql_fault_rollback_and_conflict().await;
+}
+
+async fn g3_ack_identity_sql_fault_rollback_and_conflict() {
     // A real scoped writer: bootstrap the non-admin recovery scope on an empty
     // database, then insert and classify the durable rows inside a scoped
     // transaction so the ACK runs through the scoped lineage writer (not the
@@ -1064,15 +1079,14 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
         "session-3",
     );
     let capture = crate::test_diagnostics::Capture::default();
-    let ack_result = tracing::subscriber::with_default(capture.subscriber(), || {
-        Box::pin(async {
-            store
-                .acknowledge_delivery_with_attempt_identity("delivery-3", "session-3", &now, &identity3)
-                .await
-        })
-    });
+    let subscriber = capture.subscriber();
+    let _default = tracing::subscriber::set_default(subscriber);
+    let ack_result = store
+        .acknowledge_delivery_with_attempt_identity("delivery-3", "session-3", &now, &identity3)
+        .await;
+    drop(_default);
     assert!(
-        ack_result.await.is_err(),
+        ack_result.is_err(),
         "SQL fault must fail the acknowledgement"
     );
     let output = capture.output();
@@ -1096,11 +1110,11 @@ async fn r141_g3_ack_identity_sql_fault_rollback_and_conflict() {
     );
     // The log must carry the task, delivery, attempt, owner, and fence.
     assert!(
-        output.contains("task_id=\"task-3\""),
+        output.contains("task_id=task-3"),
         "the log must carry the task id"
     );
     assert!(
-        output.contains("delivery_id=\"delivery-3\""),
+        output.contains("delivery_id=delivery-3"),
         "the log must carry the delivery id"
     );
     assert!(
