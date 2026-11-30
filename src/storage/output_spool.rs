@@ -374,20 +374,49 @@ pub(crate) async fn authenticated_native_output(
     ).to_string();
     let terminal: i64 = sqlx::query_scalar("SELECT count(*) FROM task_events WHERE task_id=? AND status IN ('completed','failed','cancelled','timed_out')")
         .bind(&id.task_id).fetch_one(&mut *c).await?;
-    if !id.validate() || expected_set != set_id || terminal != 0
-        || !matches!(state.as_str(), "prepared" | "abandoned")
-        || row.try_get::<i64, _>("attempt")? != id.attempt
-        || row.try_get::<i64, _>("completed_turns")?.checked_add(1) != Some(turn)
-        || inputs.continuation.as_ref().is_none_or(|v| row.get::<String, _>("runtime_fence") != v.runtime_generation)
-        || row.try_get::<String, _>("runtime_fence")? != row.try_get::<String, _>("runtime_generation")?
-        || Some(row.try_get::<String, _>("room_id")?) != row.try_get::<Option<String>, _>("reply_room")?
-        || row.try_get::<Option<String>, _>("thread_root")? != row.try_get::<Option<String>, _>("reply_thread_root")?
-        || row.try_get::<Option<String>, _>("reply_event_id")? != row.try_get::<Option<String>, _>("admission_event")?
-        || row.try_get::<String, _>("render_version")? != row.try_get::<String, _>("admission_render")?
-        || row.try_get::<i64, _>("acknowledged_cursor")? != -1
-        || row.try_get::<Option<String>, _>("claim_owner")?.is_some()
-        || row.try_get::<i64, _>("attempt_count")? != 0
-    { return Err(refuse("output-association")); }
+    let attempt = row.try_get::<i64, _>("attempt")?;
+    let completed_turns = row.try_get::<i64, _>("completed_turns")?;
+    let runtime_fence = row.try_get::<String, _>("runtime_fence")?;
+    let row_generation = row.try_get::<String, _>("runtime_generation")?;
+    let continuation_generation = inputs.continuation.as_ref().map(|v| v.runtime_generation.as_str());
+    let room_id = row.try_get::<String, _>("room_id")?;
+    let reply_room = row.try_get::<Option<String>, _>("reply_room")?;
+    let thread_root = row.try_get::<Option<String>, _>("thread_root")?;
+    let reply_thread_root = row.try_get::<Option<String>, _>("reply_thread_root")?;
+    let reply_event_id = row.try_get::<Option<String>, _>("reply_event_id")?;
+    let admission_event = row.try_get::<Option<String>, _>("admission_event")?;
+    let render_version = row.try_get::<String, _>("render_version")?;
+    let admission_render = row.try_get::<String, _>("admission_render")?;
+    let cursor = row.try_get::<i64, _>("acknowledged_cursor")?;
+    let claim_owner = row.try_get::<Option<String>, _>("claim_owner")?;
+    let attempt_count = row.try_get::<i64, _>("attempt_count")?;
+    let recovery_turn = matches!(state.as_str(), "prepared" | "abandoned")
+        && inputs.attempt.disposition_state == "outcome_unknown"
+        && inputs.attempt.disposition_reason.as_deref() == Some("recovery_needed");
+    let turn_ok = completed_turns.checked_add(1) == Some(turn)
+        || (recovery_turn && completed_turns == turn);
+    let reason = if !id.validate() { Some("identity") }
+        else if expected_set != set_id { Some("set") }
+        else if terminal != 0 { Some("terminal") }
+        else if !matches!(state.as_str(), "prepared" | "abandoned") { Some("state") }
+        else if attempt != id.attempt { Some("attempt") }
+        else if !turn_ok { Some("turn") }
+        else if continuation_generation.is_some_and(|generation| runtime_fence != generation) { Some("continuation-generation") }
+        else if runtime_fence != row_generation { Some("row-generation") }
+        else if Some(room_id) != reply_room { Some("room") }
+        else if thread_root != reply_thread_root { Some("thread") }
+        else if reply_event_id != admission_event { Some("event") }
+        else if render_version != admission_render { Some("render") }
+        else if cursor != -1 { Some("cursor") }
+        else if claim_owner.is_some() { Some("claim") }
+        else if attempt_count != 0 { Some("attempt-count") }
+        else { None };
+    if let Some(reason) = reason {
+        tracing::warn!(phase = "native-output-association", reason, set_id, turn, attempt,
+            completed_turns, runtime_fence = %runtime_fence, row_generation = %row_generation,
+            continuation_generation = ?continuation_generation, "authenticated output association refused");
+        return Err(refuse("output-association"));
+    }
     let total_bytes = row.try_get("total_bytes")?;
     let total_hash: String = row.try_get("total_hash")?;
     if state == "abandoned" && !total_hash.is_empty() { return Err(refuse("output-abandonment")); }

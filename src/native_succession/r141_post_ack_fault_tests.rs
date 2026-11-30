@@ -56,6 +56,10 @@ async fn r141_fault_child() {
     let pool = runtime.test_storage_pool();
     watermark(&pool, "C").await;
 
+    if mode.starts_with("renew-") {
+        acceptance::renewal::child(runtime, pool, root, &capture, &mode).await;
+    }
+
     // 2. Install the selected fault trigger (constant SQL branches).
     //    finalize: block the running -> terminal admission update.
     //    continuation: block the post-ACK continuation INSERT.
@@ -324,6 +328,16 @@ async fn r141_g16r1_finished_retry_is_readonly() {
     Box::pin(run_fault_restart("finalize", 2)).await;
 }
 
+#[tokio::test]
+async fn r141_g17r1_execution_renewal_restart_no_replay() {
+    Box::pin(run_fault_restart("renew-execution", 0)).await;
+}
+
+#[tokio::test]
+async fn r141_g17r1_setup_renewal_restart_no_replay() {
+    Box::pin(run_fault_restart("renew-setup", 0)).await;
+}
+
 /// Shared parent body for the real process-restart regression. `mode` selects
 /// the child's fault trigger: "finalize" (admission running -> terminal) or
 /// "continuation" (post-ACK continuation INSERT).
@@ -339,7 +353,11 @@ async fn run_fault_restart(mode: &str, focused: u8) {
     // 2. Launch the first-generation AppRuntime in a separate transient child process.
     let unit = format!("r141-fault-{}", uuid::Uuid::now_v7());
     let _unit_cleanup = acceptance::UnitCleanup(unit.clone());
-    eprintln!("G15 owned unit={unit} fixture={}", f.root.path().display());
+    if mode.starts_with("renew-") {
+        eprintln!("G17 owned unit={unit}");
+    } else {
+        eprintln!("G15 owned unit={unit} fixture={}", f.root.path().display());
+    }
     let mut child = tokio::process::Command::new("systemd-run")
         .args(["--user", "--wait", "--pipe", "--collect", "--unit", &unit])
         .arg("--property=RuntimeMaxSec=180")
@@ -438,7 +456,9 @@ async fn run_fault_restart(mode: &str, focused: u8) {
             .fetch_all(&pool)
             .await
             .unwrap();
-    eprintln!("R141 parent: runtime_instances={owner_rows:?}");
+    if !mode.starts_with("renew-") {
+        eprintln!("R141 parent: runtime_instances={owner_rows:?}");
+    }
     let stored_pid = owner_rows.iter().find_map(|(_, _, fp)| {
         fp.split("pid:")
             .nth(1)
@@ -455,6 +475,11 @@ async fn run_fault_restart(mode: &str, focused: u8) {
         !std::path::Path::new(&format!("/proc/{child_pid}")).exists(),
         "child PID {child_pid} must be absent (process exited)"
     );
+
+    if mode.starts_with("renew-") {
+        acceptance::renewal::recover(f, server, stream, pool, mode).await;
+        return;
+    }
 
     // 7. Only now remove the selected injected trigger.
     assert_eq!(acceptance::pair(f.root.path(), &server.uri(), mode).unwrap(), pair);

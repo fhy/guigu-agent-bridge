@@ -2121,14 +2121,14 @@ impl LeasedAcpDispatcher {
                         let observed=u64::try_from(chunk.len()).unwrap_or(u64::MAX);
                         let at=self.clock.now();
                         self.store.record_activity_with_generation(guard.lease(),state.revision,&state.runtime_generation,observed,at).await.map_err(Self::execution_error)?;
-                        let renewed=self.store.renew(guard.lease(),at,self.policy.lease_ttl).await.map_err(Self::execution_error)?;
+                        let renewed=self.renew_execution_lease(request,guard.lease(),at).await?;
                         guard.replace(renewed);last_activity=at;
                     }
                     None=>break,
                 },
                 _=self.timer.sleep(heartbeat)=>{
                     let at=self.clock.now();
-                    let renewed=self.store.renew(guard.lease(),at,self.policy.lease_ttl).await.map_err(Self::execution_error)?;
+                    let renewed=self.renew_execution_lease(request,guard.lease(),at).await?;
                     self.store.record_activity_with_generation(guard.lease(),state.revision,&state.runtime_generation,0,at).await.map_err(Self::execution_error)?;
                     guard.replace(renewed);
                 }

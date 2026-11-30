@@ -5,6 +5,8 @@ use std::path::Path;
 
 #[path = "r141_application_facts.rs"]
 mod facts;
+#[path = "r141_renewal_acceptance.rs"]
+pub(super) mod renewal;
 #[path = "r141_post_prompt_facts.rs"]
 pub(super) mod post_prompt;
 #[path = "r141_prepared_output_recovery_tests.rs"]
@@ -147,7 +149,7 @@ pub(super) async fn diagnostics(pool: &sqlx::SqlitePool) {
 
 pub(super) fn config_for(root: &Path, server: &str, mode: &str) -> Config {
     let mut config = config_at(root, server);
-    if matches!(mode, "continuation" | "finalize") {
+    if matches!(mode, "continuation" | "finalize") || mode.starts_with("renew-") {
         config.agents.get_mut("worker").unwrap().args.push(root.join("g15-prompts").display().to_string());
     }
     config

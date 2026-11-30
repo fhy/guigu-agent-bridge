@@ -1,6 +1,23 @@
 use super::*;
 
 impl LeasedAcpDispatcher {
+    pub(super) async fn renew_execution_lease(
+        &self,
+        request: &DispatchRequest<'_>,
+        lease: &Lease,
+        now: DateTime<Utc>,
+    ) -> Result<Lease, DispatchError> {
+        self.store
+            .renew(lease, now, self.policy.lease_ttl)
+            .await
+            .map_err(|error| {
+                tracing::error!(task_id = %request.task.task_id, delivery_id = %request.delivery_id,
+                    attempt = request.attempt, owner = %lease.owner, fence = lease.fence,
+                    stage = "execution-renewal", operation = "renew", category = renewal_category(&error),
+                    "execution lease renewal failed; preserving the first cause before cleanup");
+                Self::execution_error(error)
+            })
+    }
     pub(super) async fn deliver_with_renewal(
         &self,
         request: DispatchRequest<'_>,
