@@ -4,8 +4,11 @@ use sqlx::Row;
 pub(super) const ORIGINAL: &str = "018f0000-0000-7000-8000-000000000001";
 pub(super) const SECOND: &str = "018f0000-0000-7000-8000-000000000002";
 pub(super) const THIRD: &str = "018f0000-0000-7000-8000-000000000003";
+
 pub(super) fn workflow_config(root: &Path, server: &str) -> Config {
     let mut config = config_at(root, server);
+    let backend = mock_backend().display().to_string();
+    config.agents.get_mut("worker").unwrap().command = Some(backend);
     let coordinator = config.agents["worker"].clone();
     config.agents.insert("coordinator".into(), coordinator);
     config

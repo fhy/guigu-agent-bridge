@@ -3,6 +3,45 @@ use super::*;
 #[path = "workflow_containment_fixture.rs"]
 mod fixture;
 use fixture::*;
+use std::sync::OnceLock;
+
+fn mock_backend() -> std::path::PathBuf {
+    static BACKEND: OnceLock<std::path::PathBuf> = OnceLock::new();
+    BACKEND
+        .get_or_init(|| {
+            let mut path = std::env::current_exe().expect("test executable path");
+            path.pop();
+            path.pop();
+            path.push("examples/acp-mock-backend");
+            path.set_extension(std::env::consts::EXE_EXTENSION);
+            if !path.is_file() {
+                assert!(
+                    std::env::var_os("R141_C1_ROOT").is_none(),
+                    "parent must build mock"
+                );
+                let status = std::process::Command::new(env!("CARGO"))
+                    .args([
+                        "build",
+                        "--locked",
+                        "--offline",
+                        "--example",
+                        "acp-mock-backend",
+                    ])
+                    .args(["--features", "test-support"])
+                    .env("CARGO_TARGET_DIR", path.ancestors().nth(3).unwrap())
+                    .current_dir(env!("CARGO_MANIFEST_DIR"))
+                    .status()
+                    .expect("build acp-mock-backend");
+                assert!(status.success(), "acp-mock-backend build failed: {status}");
+            }
+            assert!(
+                path.is_file(),
+                "acp-mock-backend was not produced at {path:?}"
+            );
+            path
+        })
+        .clone()
+}
 
 #[tokio::test]
 async fn r141_g17qc1_application_finalize() {
@@ -78,6 +117,7 @@ async fn fault_fixture_ack(
     after_commit: bool,
     post_unknown: bool,
 ) -> (Fixture, MockServer, Stream) {
+    let _backend = mock_backend();
     let (f, server, stream) = prepare().await;
     std::fs::write(f.root.path().join("c1-prompts"), "").unwrap();
     let unit = format!("r141-c1-{}", uuid::Uuid::now_v7());
