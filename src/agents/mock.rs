@@ -536,6 +536,7 @@ enabled = true
                 delivery_id: DeliveryId::generate(),
                 attempt,
                 queue_lease: None,
+                workflow: None,
             }
         }
 

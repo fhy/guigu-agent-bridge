@@ -149,6 +149,7 @@ pub struct MatrixIngress {
     dedup: EventDedup,
     retry: Option<Arc<dyn RetryAdmission>>,
     queue: Option<Arc<crate::storage::ReliabilityStore>>,
+    workflow_bus: Option<Arc<dyn crate::bus::Bus>>,
     reap: Option<Arc<dyn crate::matrix::ReapControl>>,
     dispositions: Option<mpsc::Sender<Result<(), crate::matrix::MatrixError>>>,
     #[cfg(test)]
@@ -183,11 +184,17 @@ impl MatrixIngress {
             dedup: EventDedup::new(dedup_capacity).expect("positive dedup capacity"),
             retry: None,
             queue: None,
+            workflow_bus: None,
             reap: None,
             dispositions: None,
             #[cfg(test)]
             test_inject: None,
         }
+    }
+
+    pub fn with_workflow_bus(mut self, bus: Arc<dyn crate::bus::Bus>) -> Self {
+        self.workflow_bus = Some(bus);
+        self
     }
 
     pub fn with_queue_control_store(
@@ -268,6 +275,66 @@ impl MatrixIngress {
         event: InboundMatrixEvent,
     ) -> Result<(), crate::matrix::MatrixError> {
         let snapshot = self.reload.snapshot();
+        // JSON-shaped input is structured and never falls through to chat,
+        // including malformed/unknown workflow envelopes.
+        if event.body.trim_start().starts_with('{') {
+            let Some(principal) = snapshot.hot.workflow.principal(&event.sender) else {
+                return Ok(());
+            };
+            let Ok(envelope) = crate::models::parse_workflow(&event.body) else {
+                return Ok(());
+            };
+            if envelope.from != principal.endpoint
+                || !crate::models::authorize_workflow(principal.role, envelope.kind)
+            {
+                return Ok(());
+            }
+            let (Some(store), Some(bus)) = (&self.queue, &self.workflow_bus) else {
+                return Err(crate::matrix::MatrixError::Storage);
+            };
+            if bus.workflow_runtime_instance().is_none() {
+                return Err(crate::matrix::MatrixError::Storage);
+            }
+            let conversation = resolve_conversation(
+                self.repository.as_ref(),
+                &event.room_id,
+                event.thread_root.as_deref(),
+            )
+            .await
+            .map_err(|_| crate::matrix::MatrixError::Storage)?;
+            let context = crate::bus::AdmissionContext {
+                transport: "matrix-workflow".into(),
+                external_event_id: event.event_id.clone(),
+                room_id: event.room_id.clone(),
+                thread_root: event.thread_root.clone(),
+                reply_event_id: event.event_id.clone(),
+                monitor_room: snapshot.hot.monitor_room.clone(),
+                monitor_generation: snapshot.generation,
+            };
+            match crate::matrix::router::route_workflow_with_context(
+                &envelope,
+                conversation.id,
+                &self.registry,
+                store,
+                bus.as_ref(),
+                principal,
+                context,
+            )
+            .await
+            {
+                Ok(task) => self.replies.insert(
+                    task.task_id,
+                    ReplyContext {
+                        room_id: event.room_id,
+                        thread_root: event.thread_root,
+                        event_id: event.event_id,
+                    },
+                ),
+                Err(RouteError::Bus) => return Err(crate::matrix::MatrixError::Storage),
+                Err(_) => {}
+            }
+            return Ok(());
+        }
         let mut admin = AdminHandler::new(
             Arc::clone(&self.repository),
             self.cancellation.clone(),

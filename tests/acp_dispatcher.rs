@@ -368,6 +368,7 @@ async fn authenticated_pause_uses_real_router_and_marks_running_queue_paused() {
             delivery_id: delivery_for_run,
             attempt: 1,
             queue_lease: None,
+            workflow: None,
         };
         let _ = leased_for_run.deliver(request.clone()).await;
         let _ = leased_for_run.execute_prepared(request).await;
@@ -595,7 +596,7 @@ struct Harness {
     bus: MemoryBus,
     sink: Arc<dyn EventSink>,
     registry: Arc<EndpointRegistry>,
-    tasks_rx: mpsc::Receiver<AgentTask>,
+    tasks_rx: mpsc::Receiver<guigu_agent_bridge::bus::QueueWorkItem>,
     events_rx: mpsc::Receiver<TaskEvent>,
     repository: Arc<dyn Repository>,
     repository_impl: SqliteRepository,
@@ -1529,6 +1530,7 @@ async fn lease_conflict_is_rejected_before_the_acp_process_starts() {
         delivery_id: DeliveryId::generate(),
         attempt: 1,
         queue_lease: None,
+        workflow: None,
     };
     assert!(matches!(
         leased.deliver(request.clone()).await,
@@ -1555,6 +1557,7 @@ async fn lease_conflict_is_rejected_before_the_acp_process_starts() {
         delivery_id: DeliveryId::generate(),
         attempt: 1,
         queue_lease: None,
+        workflow: None,
     };
     assert!(matches!(
         leased.deliver(request.clone()).await,
@@ -1821,6 +1824,7 @@ async fn router_finalization_missing_endpoint_and_second_consumption_are_recover
         delivery_id: DeliveryId::generate(),
         attempt: 1,
         queue_lease: None,
+        workflow: None,
     };
     let empty = AcpDispatcherRouter::new(HashMap::new());
     assert!(matches!(
@@ -1909,6 +1913,7 @@ async fn router_finalization_missing_endpoint_and_second_consumption_are_recover
         delivery_id,
         attempt: 1,
         queue_lease: None,
+        workflow: None,
     };
     let delivery_error = leased2.deliver(request2.clone()).await;
     assert!(
@@ -2015,6 +2020,7 @@ async fn router_finalization_missing_endpoint_and_second_consumption_are_recover
         delivery_id: delivery3,
         attempt: 1,
         queue_lease: None,
+        workflow: None,
     };
     assert!(leased3.deliver(request3.clone()).await.is_err());
     sqlx::query("UPDATE execution_leases SET state='recovery_needed' WHERE task_id=?")

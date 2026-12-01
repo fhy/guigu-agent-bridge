@@ -159,9 +159,15 @@ mod recovery_bridge;
 pub mod recovery_eligibility;
 mod reliability;
 pub(crate) use reliability::owner_restart;
+pub(crate) use reliability::workflow_binding::BindingCommit;
+pub(crate) use reliability::workflow_queue::{
+    complete_terminal as complete_workflow_terminal,
+    confirmed_terminal as confirmed_workflow_terminal, validate_queue as validate_workflow_queue,
+};
 mod repository;
 pub use matrix_cutover::{CutoverState, CutoverStore, cutover_digest};
 pub use matrix_cutover_receipts::cutover_event_identity;
+pub(crate) mod session_binding_history;
 pub(crate) mod session_owner_binding;
 
 pub use cycle::{CycleHit, CycleKind, CycleLimits, DEFAULT_MAX_SUBTASKS, detect};

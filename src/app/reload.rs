@@ -39,6 +39,7 @@ impl ConfigSource for FileConfigSource {
 pub struct HotConfig {
     pub route: RoutePolicy,
     pub permissions: PermissionPolicy,
+    pub workflow: crate::matrix::permission::WorkflowPrincipalPolicy,
     pub admin: AdminPermissionPolicy,
     pub monitor_room: Option<String>,
 }
@@ -72,6 +73,11 @@ impl HotConfig {
         admin = admin.restrict_rooms(matrix.admin_rooms.iter().map(String::as_str));
         Ok(Self {
             route,
+            workflow: crate::matrix::permission::WorkflowPrincipalPolicy::build(
+                &matrix.workflow_principals,
+                registry,
+            )
+            .map_err(|_| ReloadError::Policy)?,
             permissions,
             admin,
             monitor_room: (!matrix.monitor_room.is_empty()).then(|| matrix.monitor_room.clone()),

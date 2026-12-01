@@ -105,6 +105,7 @@ mod tests {
             },
             transports: TransportsConfig {
                 matrix: MatrixTransportConfig {
+                    workflow_principals: Vec::new(),
                     enabled: false,
                     homeserver: String::new(),
                     user_id: String::new(),

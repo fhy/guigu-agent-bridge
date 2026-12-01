@@ -22,6 +22,10 @@ max_output_bytes = 1048576
 lease_ttl_seconds = 30
 
 [transports.matrix]
+# Structured workflow roles are opt-in. Chat/admin allowlists do not grant roles.
+# Each entry maps an exact Matrix user_id to a declared enabled agent_id and one
+# of coordinator/developer/reviewer/observer. Invalid reload keeps the old policy.
+workflow_principals = []
 enabled = false
 homeserver = "https://matrix.example"
 user_id = "{env:MATRIX_USER_ID}"

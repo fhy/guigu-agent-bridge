@@ -16,6 +16,14 @@ pub(crate) mod owner_restart;
 mod projections;
 #[path = "queue_control.rs"]
 mod queue_control;
+#[path = "workflow_binding.rs"]
+pub(crate) mod workflow_binding;
+#[path = "workflow_queue.rs"]
+pub(crate) mod workflow_queue;
+#[path = "workflow_reap.rs"]
+mod workflow_reap;
+#[path = "workflow_uncertainty.rs"]
+mod workflow_uncertainty;
 #[cfg(test)]
 #[path = "workflow_writer_tests.rs"]
 mod workflow_writer_tests;
@@ -113,7 +121,6 @@ pub enum ReliabilityError {
     #[error("agent queue is full")]
     QueueFull,
 }
-
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnerHeartbeatOutcome {
@@ -385,7 +392,7 @@ impl ReliabilityStore {
     ) -> Result<ReceiptOutcome, ReliabilityError> {
         let mut tx =
             super::recovery_eligibility::writer::begin(&self.pool, self.recovery.as_ref()).await?;
-        let result = self.admit_workflow_tx(&mut tx, input).await;
+        let result = self.admit_workflow_tx(&mut tx, input, None).await;
         match result {
             Ok(value) => {
                 tx.commit().await?;
@@ -402,6 +409,7 @@ impl ReliabilityStore {
         &self,
         tx: &mut super::recovery_eligibility::writer::ScopedTransaction<'_>,
         input: WorkflowAdmission<'_>,
+        metadata: Option<(&AdmissionContext, Option<&str>)>,
     ) -> Result<ReceiptOutcome, ReliabilityError> {
         if let Some(auth) = &input.authorization {
             let task_row = sqlx::query("SELECT from_agent,to_agent FROM tasks WHERE task_id=?")
@@ -518,8 +526,15 @@ impl ReliabilityStore {
             sqlx::query("INSERT INTO task_events(event_id,task_id,seq,status,timestamp,payload) VALUES(?,?,1,'queued',?,?)")
             .bind(&event_id).bind(input.task.task_id.to_string()).bind(input.now).bind("\"queued\"")
             .execute(&mut **tx).await?;
-            sqlx::query("INSERT INTO task_admissions(task_id,state,revision,runtime_instance,reply_room,reply_thread_root,reply_event_id,monitor_room,monitor_generation,render_version,created_at,updated_at) VALUES(?,'enqueued',0,NULL,NULL,?,?,NULL,0,'v1',?,?)")
-            .bind(input.task.task_id.to_string()).bind(input.external_event_id).bind(input.external_event_id)
+            // Freeze the complete admission before publishing its classification.
+            // Adding the runtime FK afterwards changes the authenticated parent set.
+            sqlx::query("INSERT INTO task_admissions(task_id,state,revision,runtime_instance,reply_room,reply_thread_root,reply_event_id,monitor_room,monitor_generation,render_version,created_at,updated_at) VALUES(?,'enqueued',0,?,?,?,?,?,?,'v1',?,?)")
+            .bind(input.task.task_id.to_string()).bind(metadata.and_then(|(_,runtime)|runtime))
+            .bind(metadata.map(|(context,_)|context.room_id.as_str()))
+            .bind(metadata.map_or(Some(input.external_event_id),|(context,_)|context.thread_root.as_deref()))
+            .bind(metadata.map_or(input.external_event_id,|(context,_)|context.reply_event_id.as_str()))
+            .bind(metadata.and_then(|(context,_)|context.monitor_room.as_deref()))
+            .bind(metadata.map_or(0,|(context,_)|context.monitor_generation as i64))
             .bind(input.now).bind(input.now).execute(&mut **tx).await?;
             for (table, key) in [
                 ("task_events", event_id.as_str()),
@@ -580,50 +595,119 @@ impl ReliabilityStore {
     ) -> Result<QueueReservation, ReliabilityError> {
         let mut tx =
             super::recovery_eligibility::writer::begin(&self.pool, self.recovery.as_ref()).await?;
-        let admission = self.admit_workflow_tx(&mut tx, input).await;
+        let (value, _) = self
+            .admit_queued_workflow_tx(&mut tx, input, room_id, thread_root, capacity, None)
+            .await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn admit_queued_workflow_tx(
+        &self,
+        tx: &mut writer::ScopedTransaction<'_>,
+        input: WorkflowAdmission<'_>,
+        room_id: &str,
+        thread_root: Option<&str>,
+        capacity: i64,
+        metadata: Option<(&AdmissionContext, Option<&str>)>,
+    ) -> Result<(QueueReservation, bool), ReliabilityError> {
+        let admission = self.admit_workflow_tx(tx, input, metadata).await;
+        let inserted = matches!(&admission, Ok(ReceiptOutcome::Inserted));
         let result = match admission {
             Ok(ReceiptOutcome::Replay { .. }) => {
                 sqlx::query("SELECT queue_id,sequence,state FROM agent_work_queue WHERE target_endpoint_id=? AND idempotency_key=?")
                     .bind(input.target_endpoint_id).bind(input.idempotency_key)
-                    .fetch_optional(&mut *tx).await?
+                    .fetch_optional(&mut **tx).await?
                     .map(|row| Ok(QueueReservation { queue_id: row.try_get("queue_id")?, sequence: row.try_get("sequence")?, state: row.try_get("state")? }))
                     .unwrap_or(Err(ReliabilityError::WorkflowConflict))
             }
             Ok(ReceiptOutcome::Inserted) => {
                 let active: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_work_queue WHERE target_endpoint_id=? AND lane='ordinary' AND state IN ('queued','claimed','running','paused')")
-                    .bind(input.target_endpoint_id).fetch_one(&mut *tx).await?;
+                    .bind(input.target_endpoint_id).fetch_one(&mut **tx).await?;
                 if active >= capacity { Err(ReliabilityError::QueueFull) } else {
                     let counter = writer::text_identity("agent_queue_counters", input.target_endpoint_id)?;
                     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_queue_counters WHERE target_endpoint_id=?)")
-                        .bind(input.target_endpoint_id).fetch_one(&mut *tx).await?;
-                    let mutation = if exists { writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &counter).await? } else { None };
+                        .bind(input.target_endpoint_id).fetch_one(&mut **tx).await?;
+                    let mutation = if exists { writer::prepare_mutation(tx, self.recovery.as_ref(), &counter).await? } else { None };
                     sqlx::query("INSERT INTO agent_queue_counters(target_endpoint_id,next_sequence,capacity,updated_at) VALUES(?,1,?,?) ON CONFLICT(target_endpoint_id) DO UPDATE SET capacity=excluded.capacity,updated_at=excluded.updated_at")
-                        .bind(input.target_endpoint_id).bind(capacity).bind(input.now).execute(&mut *tx).await?;
+                        .bind(input.target_endpoint_id).bind(capacity).bind(input.now).execute(&mut **tx).await?;
                     let sequence: i64 = sqlx::query_scalar("SELECT next_sequence FROM agent_queue_counters WHERE target_endpoint_id=?")
-                        .bind(input.target_endpoint_id).fetch_one(&mut *tx).await?;
+                        .bind(input.target_endpoint_id).fetch_one(&mut **tx).await?;
                     let queue_id = Uuid::now_v7().to_string();
                     sqlx::query("UPDATE agent_queue_counters SET next_sequence=next_sequence+1,updated_at=? WHERE target_endpoint_id=?")
-                        .bind(input.now).bind(input.target_endpoint_id).execute(&mut *tx).await?;
+                        .bind(input.now).bind(input.target_endpoint_id).execute(&mut **tx).await?;
                     sqlx::query("INSERT INTO agent_work_queue(queue_id,task_id,delivery_id,target_endpoint_id,room_id,thread_root,sender_endpoint_id,idempotency_key,body_hash,lane,state,sequence,revision,send_started,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,'ordinary','queued',?,0,0,?,?)")
-                        .bind(&queue_id).bind(input.task_id).bind(input.delivery_id).bind(input.target_endpoint_id).bind(room_id).bind(thread_root).bind(input.sender_endpoint_id).bind(input.idempotency_key).bind(input.body_hash).bind(sequence).bind(input.now).bind(input.now).execute(&mut *tx).await?;
-                    if exists { writer::complete_mutation(&mut tx, self.recovery.as_ref(), mutation).await?; }
-                    else { writer::inserted(&mut tx, self.recovery.as_ref(), &counter).await?; }
-                    writer::inserted(&mut tx, self.recovery.as_ref(), &writer::text_identity("agent_work_queue", &queue_id)?).await?;
+                        .bind(&queue_id).bind(input.task_id).bind(input.delivery_id).bind(input.target_endpoint_id).bind(room_id).bind(thread_root).bind(input.sender_endpoint_id).bind(input.idempotency_key).bind(input.body_hash).bind(sequence).bind(input.now).bind(input.now).execute(&mut **tx).await?;
+                    if exists { writer::complete_mutation(tx, self.recovery.as_ref(), mutation).await?; }
+                    else { writer::inserted(tx, self.recovery.as_ref(), &counter).await?; }
+                    writer::inserted(tx, self.recovery.as_ref(), &writer::text_identity("agent_work_queue", &queue_id)?).await?;
                     Ok(QueueReservation { queue_id, sequence, state: "queued".into() })
                 }
             }
             Err(error) => Err(error),
         };
-        match result {
-            Ok(value) => {
-                tx.commit().await?;
-                Ok(value)
-            }
-            Err(error) => {
-                tx.rollback().await?;
-                Err(error)
-            }
-        }
+        result.map(|value| (value, inserted))
+    }
+
+    /// Read the committed winner in the admission transaction, never reconstruct
+    /// delivery identity from the caller's proposed UUID.
+    pub async fn admit_workflow_item(
+        &self,
+        input: WorkflowAdmission<'_>,
+        context: crate::bus::AdmissionContext,
+        runtime_instance: Option<&str>,
+        capacity: i64,
+    ) -> Result<(crate::bus::PreAdmittedWorkflow, bool), ReliabilityError> {
+        let mut tx = writer::begin(&self.pool, self.recovery.as_ref()).await?;
+        let (reservation, inserted) = self
+            .admit_queued_workflow_tx(
+                &mut tx,
+                input,
+                &context.room_id,
+                context.thread_root.as_deref(),
+                capacity,
+                Some((&context, runtime_instance)),
+            )
+            .await?;
+        let row = sqlx::query("SELECT q.task_id,q.delivery_id,q.revision,d.attempt,e.event_id,e.timestamp FROM agent_work_queue q JOIN deliveries d ON d.delivery_id=q.delivery_id AND d.task_id=q.task_id JOIN task_events e ON e.task_id=q.task_id AND e.seq=1 WHERE q.queue_id=?")
+            .bind(&reservation.queue_id).fetch_one(&mut *tx).await?;
+        let identity = crate::bus::WorkflowQueueIdentity {
+            task_id: row
+                .try_get::<String, _>("task_id")?
+                .parse()
+                .map_err(|_| ReliabilityError::Malformed)?,
+            delivery_id: row
+                .try_get::<String, _>("delivery_id")?
+                .parse()
+                .map_err(|_| ReliabilityError::Malformed)?,
+            attempt: u32::try_from(row.try_get::<i64, _>("attempt")?)
+                .map_err(|_| ReliabilityError::Malformed)?,
+            queue_id: reservation.queue_id,
+            queue_revision: row.try_get("revision")?,
+        };
+        let queued_event = TaskEvent {
+            id: row
+                .try_get::<String, _>("event_id")?
+                .parse()
+                .map_err(|_| ReliabilityError::Malformed)?,
+            task_id: identity.task_id,
+            seq: 1,
+            status: crate::models::TaskStatus::Queued,
+            timestamp: row
+                .try_get::<String, _>("timestamp")?
+                .parse()
+                .map_err(|_| ReliabilityError::Malformed)?,
+            payload: crate::models::TaskEventPayload::Queued,
+        };
+        let work = crate::bus::PreAdmittedWorkflow {
+            task: input.task.clone(),
+            identity,
+            queued_event,
+            admission_context: context,
+        };
+        tx.commit().await?;
+        Ok((work, inserted))
     }
 
     /// Persist queue admission before making the reserved in-memory slot visible.
@@ -835,6 +919,14 @@ impl ReliabilityStore {
         }
         let mut tx =
             super::recovery_eligibility::writer::begin(&self.pool, self.recovery.as_ref()).await?;
+        let workflow: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM agent_work_queue WHERE delivery_id=?")
+                .bind(delivery_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if workflow != 0 {
+            return Err(ReliabilityError::WorkflowConflict);
+        }
         let identity =
             super::recovery_eligibility::writer::text_identity("deliveries", delivery_id)?;
         let mutation = super::recovery_eligibility::writer::prepare_mutation(
@@ -934,19 +1026,27 @@ impl ReliabilityStore {
             || identity.delivery_id != delivery_id
             || identity.session_digest != SessionOwnerBinding::digest(session_id)
         {
-            stage("validate-identity", "commit-result-unknown", Some("malformed"));
+            stage(
+                "validate-identity",
+                "commit-result-unknown",
+                Some("malformed"),
+            );
             return Err(ReliabilityError::Malformed);
         }
-        let fingerprint = identity
-            .serialize()
-            .map_err(|_| {
-                stage("serialize-identity", "commit-result-unknown", Some("malformed"));
-                ReliabilityError::Malformed
-            })?;
-        let mut tx = writer::begin(&self.pool, self.recovery.as_ref()).await.map_err(|error| {
-            stage("begin-transaction", "commit-result-unknown", Some("sql"));
-            ReliabilityError::Sql(error)
+        let fingerprint = identity.serialize().map_err(|_| {
+            stage(
+                "serialize-identity",
+                "commit-result-unknown",
+                Some("malformed"),
+            );
+            ReliabilityError::Malformed
         })?;
+        let mut tx = writer::begin(&self.pool, self.recovery.as_ref())
+            .await
+            .map_err(|error| {
+                stage("begin-transaction", "commit-result-unknown", Some("sql"));
+                ReliabilityError::Sql(error)
+            })?;
         // Read the disposition first. A committed exact duplicate is a read-only
         // confirmation: it does not re-check the (now possibly expired) lease and
         // grants no execution authority. Only a prepared disposition takes the
@@ -962,7 +1062,11 @@ impl ReliabilityStore {
             ReliabilityError::Sql(error)
         })?;
         let existing = existing.ok_or_else(|| {
-            stage("read-disposition", "commit-result-unknown", Some("malformed"));
+            stage(
+                "read-disposition",
+                "commit-result-unknown",
+                Some("malformed"),
+            );
             ReliabilityError::Malformed
         })?;
         if existing.0 == "acknowledged" {
@@ -1002,14 +1106,22 @@ impl ReliabilityStore {
                 || committed.4.as_deref().is_none_or(str::is_empty)
                 || committed.5 != identity.endpoint_id
             {
-                stage("confirm-existing", "commit-result-unknown", Some("malformed"));
+                stage(
+                    "confirm-existing",
+                    "commit-result-unknown",
+                    Some("malformed"),
+                );
                 return Err(ReliabilityError::Malformed);
             }
             stage("confirm-existing", "confirmed-existing", None);
             return Ok(true);
         }
         if existing.0 != "prepared" {
-            stage("read-disposition", "commit-result-unknown", Some("malformed"));
+            stage(
+                "read-disposition",
+                "commit-result-unknown",
+                Some("malformed"),
+            );
             return Err(ReliabilityError::Malformed);
         }
         // First ACK: validate the durable association, admission, the active
@@ -1026,14 +1138,22 @@ impl ReliabilityStore {
             ReliabilityError::Sql(error)
         })?
         .ok_or_else(|| {
-            stage("validate-association", "commit-result-unknown", Some("malformed"));
+            stage(
+                "validate-association",
+                "commit-result-unknown",
+                Some("malformed"),
+            );
             ReliabilityError::Malformed
         })?;
         if delivery_row.try_get::<String, _>("task_id")? != identity.task_id
             || delivery_row.try_get::<i64, _>("attempt")? != identity.attempt
             || delivery_row.try_get::<String, _>("target_endpoint_id")? != identity.endpoint_id
         {
-            stage("validate-association", "commit-result-unknown", Some("malformed"));
+            stage(
+                "validate-association",
+                "commit-result-unknown",
+                Some("malformed"),
+            );
             return Err(ReliabilityError::Malformed);
         }
         // Validate the admission runtime instance.
@@ -1047,7 +1167,11 @@ impl ReliabilityStore {
                     ReliabilityError::Sql(error)
                 })?;
         if admission.as_deref() != Some(identity.runtime_instance.as_str()) {
-            stage("validate-admission", "commit-result-unknown", Some("malformed"));
+            stage(
+                "validate-admission",
+                "commit-result-unknown",
+                Some("malformed"),
+            );
             return Err(ReliabilityError::Malformed);
         }
         // The runtime must be live and active, and the generation must be the
@@ -1065,7 +1189,11 @@ impl ReliabilityStore {
             ReliabilityError::Sql(error)
         })?;
         if generation != Some(identity.runtime_generation) {
-            stage("validate-runtime", "commit-result-unknown", Some("malformed"));
+            stage(
+                "validate-runtime",
+                "commit-result-unknown",
+                Some("malformed"),
+            );
             return Err(ReliabilityError::Malformed);
         }
         // The session must be persisted, owned by the delivery's endpoint, and
@@ -1086,7 +1214,11 @@ impl ReliabilityStore {
             ReliabilityError::Sql(error)
         })?;
         if session_rows != 1 {
-            stage("validate-session", "commit-result-unknown", Some("malformed"));
+            stage(
+                "validate-session",
+                "commit-result-unknown",
+                Some("malformed"),
+            );
             return Err(ReliabilityError::Malformed);
         }
         // Validate the exact active unexpired execution lease.
@@ -1105,8 +1237,9 @@ impl ReliabilityStore {
         let identity_row = writer::text_identity("deliveries", delivery_id).inspect_err(|_| {
             stage("apply-ack", "commit-result-unknown", Some("malformed"));
         })?;
-        let mutation =
-            writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &identity_row).await.map_err(|error| {
+        let mutation = writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &identity_row)
+            .await
+            .map_err(|error| {
                 stage("apply-ack", "commit-result-unknown", Some("sql"));
                 ReliabilityError::Sql(error)
             })?;
@@ -1138,10 +1271,12 @@ impl ReliabilityStore {
             stage("apply-ack", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
         }
-        writer::complete_mutation(&mut tx, self.recovery.as_ref(), mutation).await.map_err(|error| {
-            stage("apply-ack", "commit-result-unknown", Some("sql"));
-            ReliabilityError::Sql(error)
-        })?;
+        writer::complete_mutation(&mut tx, self.recovery.as_ref(), mutation)
+            .await
+            .map_err(|error| {
+                stage("apply-ack", "commit-result-unknown", Some("sql"));
+                ReliabilityError::Sql(error)
+            })?;
         if delivery.rows_affected() == 0 {
             stage("apply-ack", "commit-result-unknown", Some("malformed"));
             return Err(ReliabilityError::Malformed);
@@ -1469,9 +1604,12 @@ impl ReliabilityStore {
         &self,
         _limit: u32,
     ) -> Result<AdmissionRecovery, ReliabilityError> {
-        let (mut transaction, contained) = super::recovery_eligibility::writer::begin_contained_read(
-            &self.pool, self.recovery.as_ref(),
-        ).await?;
+        let (mut transaction, contained) =
+            super::recovery_eligibility::writer::begin_contained_read(
+                &self.pool,
+                self.recovery.as_ref(),
+            )
+            .await?;
         let result = async {
             let rows=sqlx::query("SELECT a.task_id,a.revision,a.state,r.state AS owner_state,EXISTS(SELECT 1 FROM transport_receipts receipt WHERE receipt.transport='offline-admission-hold' AND receipt.external_event_id=a.task_id AND receipt.task_id=a.task_id AND receipt.receipt_kind='admin' AND receipt.route_kind='unknown-dispatch-hold-v1' AND receipt.state='rejected' AND receipt.result_code='unknown-preserved:'||a.runtime_instance||':'||a.revision) AS explicit_hold FROM task_admissions a LEFT JOIN runtime_instances r ON r.instance_token=a.runtime_instance WHERE a.state!='terminal' ORDER BY a.created_at")
                 .fetch_all(&mut *transaction).await?;

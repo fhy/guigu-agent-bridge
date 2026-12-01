@@ -578,6 +578,7 @@ fn test_request<'a>(
         delivery_id,
         attempt: 1,
         queue_lease: None,
+        workflow: None,
     }
 }
 
@@ -1099,13 +1100,12 @@ pub(crate) async fn g17_stale_owner_successor_controls() {
     assert_eq!(lease2.resource.to_string(), resource);
     assert_ne!(lease2.owner.to_string(), old_owner);
     assert!(lease2.fence > old_fence);
-    let successor_before: (String, i64, String) = sqlx::query_as(
-        "SELECT state,fence,owner_token FROM execution_leases WHERE resource_key=?",
-    )
-    .bind(&resource)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let successor_before: (String, i64, String) =
+        sqlx::query_as("SELECT state,fence,owner_token FROM execution_leases WHERE resource_key=?")
+            .bind(&resource)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let workspaces_before: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT task_id,runtime_owner,owner_fence FROM workspace_claims WHERE state='active'",
     )
@@ -1132,13 +1132,12 @@ pub(crate) async fn g17_stale_owner_successor_controls() {
             .await,
         Err(RuntimeError::Fenced)
     ));
-    let successor_after: (String, i64, String) = sqlx::query_as(
-        "SELECT state,fence,owner_token FROM execution_leases WHERE resource_key=?",
-    )
-    .bind(&resource)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let successor_after: (String, i64, String) =
+        sqlx::query_as("SELECT state,fence,owner_token FROM execution_leases WHERE resource_key=?")
+            .bind(&resource)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let workspaces_after: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT task_id,runtime_owner,owner_fence FROM workspace_claims WHERE state='active'",
     )
@@ -1236,6 +1235,7 @@ async fn f4_storage_terminal_idempotency_contract() {
     let (claimed_tx, mut claimed_rx) = tokio::sync::oneshot::channel();
     let pending = Arc::clone(&leased.pending);
     let value = PendingLease {
+        queue: None,
         lease: lease.clone(),
         claimed: claimed_tx,
         preserved: false,
@@ -1404,6 +1404,7 @@ async fn f6_preserved_shutdown_drain_contract() {
     map.insert(
         lease.task_id,
         PendingLease {
+            queue: None,
             lease: lease.clone(),
             claimed: tx1,
             preserved: true,
@@ -1412,6 +1413,7 @@ async fn f6_preserved_shutdown_drain_contract() {
     map.insert(
         task2,
         PendingLease {
+            queue: None,
             lease: lease2.clone(),
             claimed: tx2,
             preserved: false,
@@ -1452,6 +1454,7 @@ async fn f6_preserved_execute_refusal_contract() {
     leased.pending.lock().unwrap().insert(
         lease.task_id,
         PendingLease {
+            queue: None,
             lease: lease.clone(),
             claimed: claimed_tx,
             preserved: true,

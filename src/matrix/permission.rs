@@ -29,3 +29,42 @@ impl PermissionPolicy {
         matches!(self.users.get(user_id), Some(None))
     }
 }
+
+/// Workflow authority is explicitly configured, never inferred from chat/admin access.
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowPrincipalPolicy {
+    principals: BTreeMap<String, crate::models::AuthenticatedWorkflowIngress>,
+}
+
+impl WorkflowPrincipalPolicy {
+    pub(crate) fn build(
+        entries: &[crate::config::WorkflowPrincipalConfig],
+        registry: &crate::bus::EndpointRegistry,
+    ) -> Result<Self, ()> {
+        let mut policy = Self::default();
+        let mut endpoints = std::collections::HashSet::new();
+        for entry in entries {
+            matrix_sdk::ruma::UserId::parse(&entry.user_id).map_err(|_| ())?;
+            let endpoint = registry.get_by_agent_id(&entry.agent_id).ok_or(())?;
+            if !endpoint.is_enabled() || !endpoints.insert(endpoint.id()) {
+                return Err(());
+            }
+            let principal = crate::models::AuthenticatedWorkflowIngress {
+                endpoint: endpoint.id(),
+                role: entry.role,
+            };
+            if policy
+                .principals
+                .insert(entry.user_id.clone(), principal)
+                .is_some()
+            {
+                return Err(());
+            }
+        }
+        Ok(policy)
+    }
+
+    pub fn principal(&self, sender: &str) -> Option<crate::models::AuthenticatedWorkflowIngress> {
+        self.principals.get(sender).copied()
+    }
+}

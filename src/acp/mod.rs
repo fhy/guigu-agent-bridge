@@ -80,6 +80,7 @@ pub mod transport;
 mod dispatcher;
 
 pub use client::{AcpClient, AcpLimits};
+pub(crate) use dispatcher::WorkflowReapProof;
 pub use dispatcher::{AcpDispatcher, AcpDispatcherBuilder, AcpStructuredTurn};
 pub use error::{AcpError, Phase};
 pub use framing::{FrameError, MAX_FRAME_BYTES};

@@ -175,6 +175,7 @@ fn request<'a>(f: &'a Fixture, task: &'a AgentTask, delivery: DeliveryId) -> Dis
         delivery_id: delivery,
         attempt: 1,
         queue_lease: None,
+        workflow: None,
     }
 }
 async fn reopen(f: &Fixture) {

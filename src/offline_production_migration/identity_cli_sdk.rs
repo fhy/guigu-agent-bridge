@@ -52,6 +52,7 @@ async fn initial(server: &MockServer) {
 
 async fn seed(server: &MockServer, store: &std::path::Path) -> serde_json::Value {
     let config = crate::config::MatrixTransportConfig {
+        workflow_principals: Vec::new(),
         enabled: true,
         homeserver: server.uri(),
         user_id: "@fixture:example.test".into(),

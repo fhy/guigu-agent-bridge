@@ -523,21 +523,29 @@ impl AcpDispatcher {
         tracing::debug!(task_id = %request.task.task_id, delivery_id = %request.delivery_id, attempt = request.attempt, stage = "acp-delivery", legacy_acp_results = self.inner.legacy_results, allow_nonterminal_end_turn = self.inner.allow_nonterminal_end_turn, "effective ACP completion contract");
         let prepared_at = self.inner.clock.now();
         if let Some(reliability) = &self.inner.reliability {
-            reliability
-                .prepare_delivery(
-                    &request.delivery_id.to_string(),
-                    &request.task.task_id.to_string(),
-                    request.attempt,
-                    &endpoint.to_string(),
-                    &prepared_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-                )
-                .await
-                .map_err(|_| AcpError::Storage {
-                    source: crate::storage::StorageError::Malformed {
-                        field: "delivery_dispositions",
-                        detail: "delivery preparation failed".into(),
-                    },
-                })?;
+            let preparation = if let Some(context) = request.queue_lease {
+                reliability
+                    .validate_workflow_delivery(context, &prepared_at.to_rfc3339())
+                    .await
+            } else if request.workflow.is_some() {
+                Err(crate::storage::ReliabilityError::WorkflowConflict)
+            } else {
+                reliability
+                    .prepare_delivery(
+                        &request.delivery_id.to_string(),
+                        &request.task.task_id.to_string(),
+                        request.attempt,
+                        &endpoint.to_string(),
+                        &prepared_at.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                    )
+                    .await
+            };
+            preparation.map_err(|_| AcpError::Storage {
+                source: crate::storage::StorageError::Malformed {
+                    field: "delivery_dispositions",
+                    detail: "delivery preparation failed".into(),
+                },
+            })?;
         }
         let client = self.ensure_client(request.target).await?;
         // Matrix can deliver multiple first messages for one conversation in
@@ -568,6 +576,39 @@ impl AcpDispatcher {
         };
         let session_id = match existing {
             Some(stored) => {
+                if let Some(reliability) = &self.inner.reliability {
+                    let lease = request
+                        .queue_lease
+                        .map(|q| {
+                            (
+                                q.resource_key.as_str(),
+                                q.lease_owner.as_str(),
+                                q.owner_fence,
+                            )
+                        })
+                        .or_else(|| {
+                            lease_identity.and_then(|l| {
+                                i64::try_from(l.fence)
+                                    .ok()
+                                    .map(|f| (l.resource.as_str(), l.owner.as_str(), f))
+                            })
+                        });
+                    reliability
+                        .check_session_reuse(
+                            &endpoint.to_string(),
+                            stored.session_id(),
+                            &request.task.task_id.to_string(),
+                            &request.delivery_id.to_string(),
+                            lease,
+                        )
+                        .await
+                        .map_err(|_| AcpError::Storage {
+                            source: crate::storage::StorageError::Malformed {
+                                field: "session_owner_bindings",
+                                detail: "unresolved session sibling".into(),
+                            },
+                        })?;
+                }
                 tracing::debug!(task_id = %request.task.task_id, stage = "acp-session", action = "resume", "reconfirming durable session before acceptance");
                 // A live session is re-confirmed with the agent rather than assumed:
                 // `resume` is this attempt's acknowledgement, and it is what makes a
@@ -621,7 +662,7 @@ impl AcpDispatcher {
             let now = now.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
             let acknowledged = (if let Some(lease) = request.queue_lease {
                 let generation = reliability
-                    .runtime_generation(&lease.runtime_owner)
+                    .runtime_generation(&lease.runtime_instance)
                     .await
                     .map_err(|_| AcpError::Storage {
                         source: crate::storage::StorageError::Malformed {
@@ -645,14 +686,17 @@ impl AcpDispatcher {
                     .inner
                     .spawn_gate
                     .as_ref()
-                    .and_then(AcpSpawnGate::binding_identity)
+                    .and_then(|gate| {
+                        let pid = self.inner.transport.lock().ok()?.as_ref()?.child_pid();
+                        gate.binding_identity_for_pid(pid)
+                    })
                     .ok_or_else(|| AcpError::Storage {
                         source: crate::storage::StorageError::Malformed {
                             field: "owner_binding",
                             detail: "child or containment identity unavailable".into(),
                         },
                     })?;
-                let binding = SessionOwnerBinding {
+                let proposed = SessionOwnerBinding {
                     binding_id: uuid::Uuid::now_v7().to_string(),
                     task_id: request.task.task_id.to_string(),
                     delivery_id: request.delivery_id.to_string(),
@@ -662,7 +706,7 @@ impl AcpDispatcher {
                     conversation_id: conversation.to_string(),
                     cwd_digest: SessionOwnerBinding::digest(&self.inner.cwd),
                     backend_id: client.backend_id().to_owned(),
-                    runtime_instance: lease.runtime_owner.clone(),
+                    runtime_instance: lease.runtime_instance.clone(),
                     runtime_generation: generation,
                     resource_key: lease.resource_key.clone(),
                     owner_fence: lease.owner_fence,
@@ -684,14 +728,41 @@ impl AcpDispatcher {
                     created_at: now.clone(),
                     updated_at: now.clone(),
                 };
-                reliability
-                    .acknowledge_delivery_with_binding(
-                        &request.delivery_id.to_string(),
-                        &session_id,
-                        &now,
-                        &binding,
-                    )
+                let (binding, accepted_session) =
+                    lease.binding.get_or_init(|| (proposed, session_id.clone()));
+                if accepted_session != &session_id {
+                    return Err(AcpError::Storage {
+                        source: crate::storage::StorageError::Malformed {
+                            field: "owner_binding",
+                            detail: "attempt session changed".into(),
+                        },
+                    });
+                }
+                if generation != lease.runtime_generation {
+                    return Err(AcpError::Storage {
+                        source: crate::storage::StorageError::Malformed {
+                            field: "owner_binding",
+                            detail: "runtime generation changed".into(),
+                        },
+                    });
+                }
+                match reliability
+                    .acknowledge_workflow_binding(lease, &session_id, binding, &now)
                     .await
+                {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        #[cfg(test)]
+                        eprintln!("G17Q fixture ACK write error: {error:?}");
+                        let _ = error;
+                        reliability
+                            .record_unknown_binding_commit(lease, &session_id, binding, &now)
+                            .await
+                            .map(|result| {
+                                matches!(result, crate::storage::BindingCommit::Committed)
+                            })
+                    }
+                }
             } else if let Some(lease) = lease_identity {
                 self.acknowledge_with_attempt_identity(
                     reliability,
@@ -1180,5 +1251,48 @@ mod tests {
     fn the_dispatcher_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<AcpDispatcher>();
+    }
+}
+/// Positive join evidence tied to one exact immutable workflow binding.
+/// Construction is private to the dispatcher that owns the transport.
+pub(crate) struct WorkflowReapProof {
+    binding: SessionOwnerBinding,
+}
+impl WorkflowReapProof {
+    pub(crate) fn matches(&self, binding: &SessionOwnerBinding) -> bool {
+        &self.binding == binding
+    }
+}
+impl AcpDispatcher {
+    pub(crate) async fn reap_workflow_binding(
+        &self,
+        binding: &SessionOwnerBinding,
+    ) -> Option<WorkflowReapProof> {
+        let _connecting = self.inner.connecting.lock().await;
+        let transport = self.inner.transport.lock().ok()?.clone()?;
+        let identity = self
+            .inner
+            .spawn_gate
+            .as_ref()?
+            .binding_identity_for_pid(transport.child_pid())?;
+        if identity
+            != (
+                binding.child_pid,
+                binding.child_starttime,
+                binding.executable_fingerprint.clone(),
+                binding.domain_device,
+                binding.domain_inode,
+            )
+            || RuntimeOwnerEvidence::capture()?.boot_id != binding.boot_id
+        {
+            return None;
+        }
+        self.take_client();
+        if !transport.shutdown_reaped().await {
+            return None;
+        }
+        Some(WorkflowReapProof {
+            binding: binding.clone(),
+        })
     }
 }

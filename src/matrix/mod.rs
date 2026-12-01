@@ -21,11 +21,11 @@ pub(crate) mod intent_diagnostic;
 #[cfg(test)]
 mod intent_diagnostic_tests;
 pub(crate) mod outbound;
-mod permission;
+pub(crate) mod permission;
 pub(crate) mod rebuild_gap;
 mod reply;
 pub(crate) mod response_identity;
-mod router;
+pub(crate) mod router;
 mod store_identity;
 pub(crate) mod succession_payload;
 mod sync;

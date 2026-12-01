@@ -93,6 +93,36 @@ pub async fn route_workflow(
     bus: &dyn Bus,
     ingress: AuthenticatedWorkflowIngress,
 ) -> Result<AgentTask, RouteError> {
+    route_workflow_with_context(
+        envelope,
+        conversation_id,
+        registry,
+        reliability,
+        bus,
+        ingress,
+        AdmissionContext {
+            transport: "matrix-workflow".into(),
+            external_event_id: envelope.message_id.clone(),
+            room_id: "workflow".into(),
+            thread_root: Some(envelope.correlation_id.clone()),
+            reply_event_id: envelope.message_id.clone(),
+            monitor_room: None,
+            monitor_generation: 0,
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn route_workflow_with_context(
+    envelope: &WorkflowEnvelope,
+    conversation_id: ConversationId,
+    registry: &EndpointRegistry,
+    reliability: &ReliabilityStore,
+    bus: &dyn Bus,
+    ingress: AuthenticatedWorkflowIngress,
+    context: AdmissionContext,
+) -> Result<AgentTask, RouteError> {
     if envelope.schema != crate::models::workflow::WORKFLOW_SCHEMA
         || envelope.from == envelope.to
         || !matches!(
@@ -139,8 +169,8 @@ pub async fn route_workflow(
             .map_err(|_| RouteError::Bus)?
             .ok_or(RouteError::Forbidden)?
     };
-    let _reservation = reliability
-        .admit_queued_workflow(
+    let (work, inserted) = reliability
+        .admit_workflow_item(
             WorkflowAdmission {
                 transport: "matrix-workflow",
                 external_event_id: &envelope.message_id,
@@ -161,8 +191,8 @@ pub async fn route_workflow(
                         expected_revision,
                     }),
             },
-            "workflow",
-            Some(&envelope.correlation_id),
+            context,
+            bus.workflow_runtime_instance(),
             32,
         )
         .await
@@ -171,20 +201,11 @@ pub async fn route_workflow(
             ReliabilityError::WorkflowUnauthorized => RouteError::Forbidden,
             _ => RouteError::Bus,
         })?;
-    bus.submit_with_context(
-        task.clone(),
-        AdmissionContext {
-            transport: "matrix-workflow".into(),
-            external_event_id: envelope.message_id.clone(),
-            room_id: "workflow".into(),
-            thread_root: Some(envelope.correlation_id.clone()),
-            reply_event_id: envelope.message_id.clone(),
-            monitor_room: None,
-            monitor_generation: 0,
-        },
-    )
-    .await
-    .map_err(|_| RouteError::Bus)?;
+    if inserted {
+        bus.enqueue_admitted_workflow(work)
+            .await
+            .map_err(|_| RouteError::Bus)?;
+    }
     Ok(task)
 }
 

@@ -1489,6 +1489,7 @@ impl AppRuntime {
                 )
                 .with_dispositions(dispositions)
                 .with_queue_control_store(Arc::new(reliability.clone()))
+                .with_workflow_bus(durable_bus.clone())
                 .with_reap_control(acp.clone())
                 .with_retry_admission(retry)
                 .start_supervised(move |class| {

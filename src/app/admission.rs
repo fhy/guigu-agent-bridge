@@ -13,7 +13,7 @@ use crate::{
 #[derive(Clone)]
 pub struct PersistingBus {
     registry: Arc<EndpointRegistry>,
-    tasks: mpsc::Sender<AgentTask>,
+    tasks: mpsc::Sender<crate::bus::QueueWorkItem>,
     events: Arc<dyn EventSink>,
     repository: SqliteRepository,
     clock: Clock,
@@ -28,7 +28,7 @@ impl PersistingBus {
         events: Arc<dyn EventSink>,
         repository: SqliteRepository,
         clock: Clock,
-    ) -> (Self, mpsc::Receiver<AgentTask>) {
+    ) -> (Self, mpsc::Receiver<crate::bus::QueueWorkItem>) {
         assert!(capacity > 0);
         let (tasks, receiver) = mpsc::channel(capacity);
         (
@@ -57,10 +57,12 @@ impl PersistingBus {
 
     pub async fn enqueue_persisted(&self, task: AgentTask) -> Result<(), BusError> {
         self.registry.validate_target(task.to_agent)?;
-        self.tasks.try_send(task).map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => BusError::QueueFull,
-            mpsc::error::TrySendError::Closed(_) => BusError::TaskChannelClosed,
-        })
+        self.tasks
+            .try_send(task.into())
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => BusError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => BusError::TaskChannelClosed,
+            })
     }
 
     fn submit_inner<'a>(
@@ -124,7 +126,7 @@ impl PersistingBus {
                     .await
                     .map_err(|_| BusError::TaskChannelClosed)?;
             }
-            permit.send(task.clone());
+            permit.send(task.clone().into());
             self.events.emit(event).await?;
             Ok(task)
         })
@@ -132,6 +134,28 @@ impl PersistingBus {
 }
 
 impl Bus for PersistingBus {
+    fn workflow_runtime_instance(&self) -> Option<&str> {
+        self.reliability
+            .as_ref()
+            .map(|(_, runtime)| runtime.as_str())
+    }
+
+    fn enqueue_admitted_workflow<'a>(
+        &'a self,
+        work: crate::bus::PreAdmittedWorkflow,
+    ) -> BusFuture<'a, Result<(), BusError>> {
+        Box::pin(async move {
+            self.registry.validate_target(work.task.to_agent)?;
+            let permit = self.tasks.try_reserve().map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => BusError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => BusError::TaskChannelClosed,
+            })?;
+            let event = work.queued_event.clone();
+            permit.send(crate::bus::QueueWorkItem::Workflow(Box::new(work)));
+            self.events.emit(event).await
+        })
+    }
+
     fn submit<'a>(&'a self, task: AgentTask) -> BusFuture<'a, Result<(), BusError>> {
         Box::pin(async move { self.submit_inner(task, None).await.map(|_| ()) })
     }

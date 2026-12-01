@@ -42,6 +42,40 @@ pub(crate) struct SessionOwnerBinding {
 }
 
 impl SessionOwnerBinding {
+    pub(crate) fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        let state = match row.try_get::<&str, _>("state")? {
+            "bound" => "bound",
+            "unknown" => "unknown",
+            "reaped" => "reaped",
+            _ => return Err(sqlx::Error::Protocol("invalid binding state".into())),
+        };
+        Ok(Self {
+            state,
+            binding_id: row.try_get("binding_id")?,
+            task_id: row.try_get("task_id")?,
+            delivery_id: row.try_get("delivery_id")?,
+            attempt: row.try_get("attempt")?,
+            session_id_digest: row.try_get("session_id_digest")?,
+            endpoint_id: row.try_get("endpoint_id")?,
+            conversation_id: row.try_get("conversation_id")?,
+            cwd_digest: row.try_get("cwd_digest")?,
+            backend_id: row.try_get("backend_id")?,
+            runtime_instance: row.try_get("runtime_instance")?,
+            runtime_generation: row.try_get("runtime_generation")?,
+            resource_key: row.try_get("resource_key")?,
+            owner_fence: row.try_get("owner_fence")?,
+            child_pid: row.try_get("child_pid")?,
+            child_starttime: row.try_get("child_starttime")?,
+            executable_fingerprint: row.try_get("executable_fingerprint")?,
+            boot_id: row.try_get("boot_id")?,
+            domain_device: row.try_get("domain_device")?,
+            domain_inode: row.try_get("domain_inode")?,
+            binding_revision: row.try_get("binding_revision")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
+
     pub(crate) fn digest(value: &str) -> String {
         format!("{:x}", Sha256::digest(value.as_bytes()))
     }
@@ -115,7 +149,7 @@ impl SessionOwnerBindingStore {
         revision: i64,
         now: &str,
     ) -> Result<bool, BindingError> {
-        let result = sqlx::query("UPDATE session_owner_bindings SET state='reaped',binding_revision=binding_revision+1,updated_at=? WHERE binding_id=? AND binding_revision=? AND state='bound'")
+        let result = sqlx::query("UPDATE session_owner_bindings SET state='reaped',binding_revision=binding_revision+1,updated_at=? WHERE binding_id=? AND binding_revision=? AND state='bound' AND NOT EXISTS(SELECT 1 FROM agent_work_queue q WHERE q.delivery_id=session_owner_bindings.delivery_id)")
             .bind(now).bind(binding_id).bind(revision).execute(&self.pool).await.map_err(|_| BindingError::Database)?;
         Ok(result.rows_affected() == 1)
     }
@@ -168,5 +202,29 @@ mod tests {
         };
         assert_eq!(store.insert(&binding).await, Err(BindingError::Conflict));
         pool.close().await;
+    }
+}
+
+impl SessionOwnerBinding {
+    pub(crate) async fn insert_tx(
+        &self,
+        connection: &mut sqlx::SqliteConnection,
+    ) -> Result<(), sqlx::Error> {
+        let binding = self;
+        sqlx::query("INSERT INTO session_owner_bindings (binding_id,task_id,delivery_id,attempt,session_id_digest,endpoint_id,conversation_id,cwd_digest,backend_id,runtime_instance,runtime_generation,resource_key,owner_fence,child_pid,child_starttime,executable_fingerprint,boot_id,domain_device,domain_inode,binding_revision,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(&binding.binding_id).bind(&binding.task_id).bind(&binding.delivery_id).bind(binding.attempt)
+            .bind(&binding.session_id_digest).bind(&binding.endpoint_id).bind(&binding.conversation_id).bind(&binding.cwd_digest)
+            .bind(&binding.backend_id).bind(&binding.runtime_instance).bind(binding.runtime_generation).bind(&binding.resource_key)
+            .bind(binding.owner_fence).bind(binding.child_pid).bind(binding.child_starttime).bind(&binding.executable_fingerprint)
+            .bind(&binding.boot_id).bind(binding.domain_device).bind(binding.domain_inode).bind(binding.binding_revision)
+            .bind(binding.state).bind(&binding.created_at).bind(&binding.updated_at).execute(&mut *connection).await?;
+        Ok(())
+    }
+    pub(crate) async fn matches_identity(
+        &self,
+        connection: &mut sqlx::SqliteConnection,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_owner_bindings WHERE binding_id=? AND task_id=? AND delivery_id=? AND attempt=? AND session_id_digest=? AND endpoint_id=? AND conversation_id=? AND cwd_digest=? AND backend_id=? AND runtime_instance=? AND runtime_generation=? AND resource_key=? AND owner_fence=? AND child_pid=? AND child_starttime=? AND executable_fingerprint=? AND boot_id=? AND domain_device=? AND domain_inode=? AND created_at=?)")
+            .bind(&self.binding_id).bind(&self.task_id).bind(&self.delivery_id).bind(self.attempt).bind(&self.session_id_digest).bind(&self.endpoint_id).bind(&self.conversation_id).bind(&self.cwd_digest).bind(&self.backend_id).bind(&self.runtime_instance).bind(self.runtime_generation).bind(&self.resource_key).bind(self.owner_fence).bind(self.child_pid).bind(self.child_starttime).bind(&self.executable_fingerprint).bind(&self.boot_id).bind(self.domain_device).bind(self.domain_inode).bind(&self.created_at).fetch_one(connection).await
     }
 }

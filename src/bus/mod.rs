@@ -143,7 +143,7 @@ pub use worker::{
 /// swapped without touching callers.
 pub type BusFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionContext {
     pub transport: String,
     pub external_event_id: String,
@@ -154,6 +154,89 @@ pub struct AdmissionContext {
     pub monitor_generation: u64,
 }
 
+/// Durable admission identity; revisions are returned by storage CAS operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowQueueIdentity {
+    pub task_id: crate::models::TaskId,
+    pub delivery_id: crate::models::DeliveryId,
+    pub attempt: u32,
+    pub queue_id: String,
+    pub queue_revision: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreAdmittedWorkflow {
+    pub task: AgentTask,
+    pub identity: WorkflowQueueIdentity,
+    pub queued_event: crate::models::TaskEvent,
+    pub admission_context: AdmissionContext,
+}
+
+#[derive(Debug, Clone)]
+pub enum QueueWorkItem {
+    Ordinary(AgentTask),
+    Workflow(Box<PreAdmittedWorkflow>),
+}
+
+impl From<AgentTask> for QueueWorkItem {
+    fn from(task: AgentTask) -> Self {
+        Self::Ordinary(task)
+    }
+}
+
+impl std::ops::Deref for QueueWorkItem {
+    type Target = AgentTask;
+    fn deref(&self) -> &AgentTask {
+        match self {
+            Self::Ordinary(task) => task,
+            Self::Workflow(work) => &work.task,
+        }
+    }
+}
+
+impl PartialEq<AgentTask> for QueueWorkItem {
+    fn eq(&self, other: &AgentTask) -> bool {
+        &**self == other
+    }
+}
+
+/// Legacy injected receivers and the production tagged receiver share the worker.
+/// No forwarding task or second channel is introduced.
+pub enum TaskReceiver {
+    Ordinary(tokio::sync::mpsc::Receiver<AgentTask>),
+    Tagged(tokio::sync::mpsc::Receiver<QueueWorkItem>),
+}
+impl From<tokio::sync::mpsc::Receiver<AgentTask>> for TaskReceiver {
+    fn from(rx: tokio::sync::mpsc::Receiver<AgentTask>) -> Self {
+        Self::Ordinary(rx)
+    }
+}
+impl From<tokio::sync::mpsc::Receiver<QueueWorkItem>> for TaskReceiver {
+    fn from(rx: tokio::sync::mpsc::Receiver<QueueWorkItem>) -> Self {
+        Self::Tagged(rx)
+    }
+}
+impl TaskReceiver {
+    fn max_capacity(&self) -> usize {
+        match self {
+            Self::Ordinary(rx) => rx.max_capacity(),
+            Self::Tagged(rx) => rx.max_capacity(),
+        }
+    }
+    fn try_recv(&mut self) -> Result<QueueWorkItem, tokio::sync::mpsc::error::TryRecvError> {
+        match self {
+            Self::Ordinary(rx) => rx.try_recv().map(Into::into),
+            Self::Tagged(rx) => rx.try_recv(),
+        }
+    }
+    async fn recv(&mut self) -> Option<QueueWorkItem> {
+        match self {
+            Self::Ordinary(rx) => rx.recv().await.map(Into::into),
+            Self::Tagged(rx) => rx.recv().await,
+        }
+    }
+}
+
 /// Submission-side abstraction of the task queue.
 ///
 /// Implementations hide the concrete queue. T011 (message routing) and T014 (ACP
@@ -161,6 +244,10 @@ pub struct AdmissionContext {
 /// at construction ([`BusReceivers`]); T007 (mock agent) and tests can inject a
 /// substitute.
 pub trait Bus: Send + Sync {
+    fn workflow_runtime_instance(&self) -> Option<&str> {
+        None
+    }
+
     /// Validate the target, enqueue `task`, then emit its `Queued` event.
     ///
     /// Returns `Ok(())` once the task is queued and its `Queued` event
@@ -189,6 +276,15 @@ pub trait Bus: Send + Sync {
     /// it twice and produces two independent `seq = 1` events. Durable
     /// idempotency (unique `seq` per task, duplicate suppression) is T009/T018.
     fn submit<'a>(&'a self, task: AgentTask) -> BusFuture<'a, Result<(), BusError>>;
+
+    /// Enqueue the durable winner without ordinary admission or a new Queued event.
+    /// Unsupported buses refuse; there is no ordinary fallback.
+    fn enqueue_admitted_workflow<'a>(
+        &'a self,
+        _work: PreAdmittedWorkflow,
+    ) -> BusFuture<'a, Result<(), BusError>> {
+        Box::pin(async { Err(BusError::TaskChannelClosed) })
+    }
 
     fn submit_with_context<'a>(
         &'a self,

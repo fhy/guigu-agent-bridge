@@ -338,6 +338,7 @@ pub struct DispatchRequest<'a> {
     pub attempt: u32,
     /// Producer-owned lease facts captured before dispatch.
     pub queue_lease: Option<&'a QueueLeaseContext>,
+    pub workflow: Option<&'a crate::bus::WorkflowQueueIdentity>,
 }
 
 /// The terminal outcome produced by [`TaskDispatcher::execute`].
@@ -455,8 +456,17 @@ pub enum LifecycleResult {
 /// authority and is never reconstructed from an AgentTask.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueLeaseContext {
+    pub(crate) binding: Arc<
+        std::sync::OnceLock<(
+            crate::storage::session_owner_binding::SessionOwnerBinding,
+            String,
+        )>,
+    >,
     pub resource_key: String,
-    pub runtime_owner: String,
+    pub lease_owner: String,
+    pub runtime_instance: String,
+    pub runtime_generation: i64,
+    pub identity: crate::bus::WorkflowQueueIdentity,
     pub owner_fence: i64,
     pub expires_at: String,
 }
@@ -466,37 +476,6 @@ pub trait TaskLifecycle: Send + Sync {
         &'a self,
         event: &'a TaskEvent,
     ) -> BusFuture<'a, Result<LifecycleResult, DispatchError>>;
-
-    /// Optional durable queue hooks. The default preserves legacy callers that
-    /// do not provide a SQLite queue; production assembly supplies these hooks
-    /// together with the real lease/workspace authority.
-    fn claim_queue<'a>(
-        &'a self,
-        _task: &'a AgentTask,
-    ) -> BusFuture<'a, Result<Option<QueueLeaseContext>, DispatchError>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn mark_queue_send_started<'a>(
-        &'a self,
-        _task: &'a AgentTask,
-        _lease: &'a QueueLeaseContext,
-    ) -> BusFuture<'a, Result<(), DispatchError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn renew_queue_lease<'a>(
-        &'a self,
-        _task: &'a AgentTask,
-        _lease: &'a QueueLeaseContext,
-    ) -> BusFuture<'a, Result<(), DispatchError>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn release_queue_lease<'a>(
-        &'a self,
-        _task: &'a AgentTask,
-        _lease: &'a QueueLeaseContext,
-    ) -> BusFuture<'a, Result<(), DispatchError>> {
-        Box::pin(async { Ok(()) })
-    }
 }
 
 /// Sends tasks to a target agent and runs them to a terminal outcome.
@@ -633,7 +612,7 @@ impl fmt::Debug for DispatcherRegistry {
 struct QueuedTask {
     priority: Priority,
     arrival: u64,
-    task: AgentTask,
+    task: crate::bus::QueueWorkItem,
 }
 
 impl PartialEq for QueuedTask {
@@ -669,7 +648,8 @@ struct PriorityQueue {
 }
 
 impl PriorityQueue {
-    fn push(&mut self, task: AgentTask, arrival: u64) {
+    fn push(&mut self, task: impl Into<crate::bus::QueueWorkItem>, arrival: u64) {
+        let task = task.into();
         self.heap.push(QueuedTask {
             priority: task.priority,
             arrival,
@@ -677,7 +657,7 @@ impl PriorityQueue {
         });
     }
 
-    fn pop(&mut self) -> Option<AgentTask> {
+    fn pop(&mut self) -> Option<crate::bus::QueueWorkItem> {
         self.heap.pop().map(|queued| queued.task)
     }
 
@@ -704,7 +684,7 @@ impl PriorityQueue {
 /// `Disconnected` is reported, so a closed channel is drained rather than
 /// signalled early.
 fn admit_ready(
-    tasks: &mut mpsc::Receiver<AgentTask>,
+    tasks: &mut crate::bus::TaskReceiver,
     queue: &mut PriorityQueue,
     arrival: &mut u64,
 ) -> bool {
@@ -1066,7 +1046,7 @@ impl fmt::Debug for WorkerBuilder {
 /// See the module docs for lifecycle, failure and ordering contracts.
 pub struct Worker {
     registry: Arc<EndpointRegistry>,
-    tasks: mpsc::Receiver<AgentTask>,
+    tasks: crate::bus::TaskReceiver,
     events: Arc<dyn EventSink>,
     clock: Clock,
     dispatchers: DispatcherRegistry,
@@ -1086,14 +1066,14 @@ impl Worker {
     /// [`Worker::builder`] for timeout/cancellation/retry.
     pub fn new(
         registry: Arc<EndpointRegistry>,
-        tasks: mpsc::Receiver<AgentTask>,
+        tasks: impl Into<crate::bus::TaskReceiver>,
         events: Arc<dyn EventSink>,
         clock: Clock,
         dispatchers: DispatcherRegistry,
     ) -> Self {
         Self {
             registry,
-            tasks,
+            tasks: tasks.into(),
             events,
             clock,
             dispatchers,
@@ -1111,7 +1091,7 @@ impl Worker {
     /// indistinguishable from [`Worker::new`].
     pub fn builder(
         registry: Arc<EndpointRegistry>,
-        tasks: mpsc::Receiver<AgentTask>,
+        tasks: impl Into<crate::bus::TaskReceiver>,
         events: Arc<dyn EventSink>,
         clock: Clock,
         dispatchers: DispatcherRegistry,
@@ -1128,7 +1108,7 @@ impl Worker {
     /// `DispatcherRegistry::new().with(transport, dispatcher)`.
     pub fn with_dispatcher(
         registry: Arc<EndpointRegistry>,
-        tasks: mpsc::Receiver<AgentTask>,
+        tasks: impl Into<crate::bus::TaskReceiver>,
         events: Arc<dyn EventSink>,
         clock: Clock,
         transport: TransportType,
@@ -1211,7 +1191,12 @@ impl Worker {
     /// This is the single implementation of the checkpoint order, the `seq`
     /// grammar and the retry/limit rules documented on the module: every branch
     /// either loops for another attempt or writes exactly one terminal event.
-    async fn process(&self, task: AgentTask) -> Result<(), WorkerError> {
+    async fn process(&self, work: crate::bus::QueueWorkItem) -> Result<(), WorkerError> {
+        let workflow = match &work {
+            crate::bus::QueueWorkItem::Workflow(work) => Some(&work.identity),
+            _ => None,
+        };
+        let task = &*work;
         let task_id = task.task_id;
         let deadline = task.deadline;
 
@@ -1233,7 +1218,7 @@ impl Worker {
         if let Some(deadline) = self.expired(deadline) {
             return self.timed_out_task(task_id, 2, deadline).await;
         }
-        if let Some(error) = self.config.limits.violation(&task) {
+        if let Some(error) = self.config.limits.violation(task) {
             // A cycle hit reuses `Failed` (the model has no `LoopDetected`) and
             // blocks delivery: no `Dispatched`, no dispatcher call.
             return self.fail_task(task_id, 2, error).await;
@@ -1263,19 +1248,6 @@ impl Worker {
             return self.fail_task(task_id, 2, error).await;
         };
 
-        // Durable queue admission is consumed here, immediately before the
-        // first delivery event. The lifecycle implementation owns the real
-        // workspace-derived lease and returns its captured fence; Worker never
-        // fabricates an execution identity.
-        let queue_lease = if let Some(lifecycle) = &self.lifecycle {
-            match lifecycle.claim_queue(&task).await {
-                Ok(value) => value,
-                Err(error) => return self.fail_task(task_id, 2, error.to_string()).await,
-            }
-        } else {
-            None
-        };
-
         // One subscription for the whole task, created before the first await
         // that a cancellation could race. The receiver is version-triggered, so a
         // signal recorded after this point cannot be missed, and one recorded
@@ -1290,7 +1262,7 @@ impl Worker {
         // only in this call: no cross-task counter, no `seen` set, no dedup
         // (T005 D6).
         let mut seq: u64 = 2;
-        let mut attempt: u32 = 1;
+        let mut attempt: u32 = workflow.map_or(1, |identity| identity.attempt);
 
         loop {
             // CP-1 — before every `Dispatched`, retries included.
@@ -1304,13 +1276,15 @@ impl Worker {
             // One delivery attempt: a fresh identity and an incremented attempt,
             // so a retry is a new delivery record rather than a rewrite of the
             // previous one. Both stages of this attempt share both fields.
-            let delivery_id = DeliveryId::generate();
+            let delivery_id =
+                workflow.map_or_else(DeliveryId::generate, |identity| identity.delivery_id);
             let request = DispatchRequest {
-                task: &task,
+                task,
                 target,
                 delivery_id,
                 attempt,
-                queue_lease: queue_lease.as_ref(),
+                queue_lease: None,
+                workflow,
             };
 
             // Paths B/C: the delivery attempt is recorded before it is made.
@@ -1328,21 +1302,6 @@ impl Worker {
             self.emit(dispatched, task_id, seq).await?;
             seq += 1;
 
-            if let (Some(lifecycle), Some(lease)) = (&self.lifecycle, &queue_lease)
-                && let Err(error) = lifecycle.mark_queue_send_started(&task, lease).await
-            {
-                return self.fail_task(task_id, seq, error.to_string()).await;
-            }
-
-            // Legacy delivery is raced. Prepared delivery owns durable side
-            // effects, so retain it through its bounded startup before CP2 can
-            // reap/finalize; dropping it would orphan a lease before its owner
-            // and cancellation channel have been installed.
-            if let (Some(lifecycle), Some(lease)) = (&self.lifecycle, &queue_lease)
-                && let Err(error) = lifecycle.renew_queue_lease(&task, lease).await
-            {
-                return self.fail_task(task_id, seq, error.to_string()).await;
-            }
             let delivery = dispatcher.deliver(request.clone());
             let delivered = if dispatcher.supports_prepared() {
                 Raced::Done(delivery.await)
@@ -2014,7 +1973,7 @@ mod tests {
     fn drain(queue: &mut PriorityQueue) -> Vec<String> {
         let mut order = Vec::new();
         while let Some(task) = queue.pop() {
-            order.push(task.text);
+            order.push(task.text.clone());
         }
         order
     }
@@ -2059,19 +2018,25 @@ mod tests {
     #[test]
     fn priority_queue_handles_boundary_priorities_and_alternating_push_pop() {
         let mut queue = PriorityQueue::default();
-        assert_eq!(queue.pop(), None, "an empty queue yields nothing");
+        assert!(queue.pop().is_none(), "an empty queue yields nothing");
 
         queue.push(task("min", 0), 0);
         queue.push(task("max", 10), 1);
-        assert_eq!(queue.pop().map(|t| t.text), Some("max".to_string()));
-        assert_eq!(queue.pop().map(|t| t.text), Some("min".to_string()));
-        assert_eq!(queue.pop(), None);
+        assert_eq!(queue.pop().map(|t| t.text.clone()), Some("max".to_string()));
+        assert_eq!(queue.pop().map(|t| t.text.clone()), Some("min".to_string()));
+        assert!(queue.pop().is_none());
 
         // A single remaining task is still popped after further pushes.
         queue.push(task("only", 5), 2);
         queue.push(task("default", 5), 3);
-        assert_eq!(queue.pop().map(|t| t.text), Some("only".to_string()));
-        assert_eq!(queue.pop().map(|t| t.text), Some("default".to_string()));
+        assert_eq!(
+            queue.pop().map(|t| t.text.clone()),
+            Some("only".to_string())
+        );
+        assert_eq!(
+            queue.pop().map(|t| t.text.clone()),
+            Some("default".to_string())
+        );
     }
 
     /// Fill every free slot of `channel` (a bounded `try_send` producer).
@@ -2089,7 +2054,8 @@ mod tests {
     #[test]
     fn one_admission_step_reads_at_most_the_channel_capacity() {
         const CAPACITY: usize = 4;
-        let (tx, mut rx) = mpsc::channel::<AgentTask>(CAPACITY);
+        let (tx, rx) = mpsc::channel::<AgentTask>(CAPACITY);
+        let mut rx = crate::bus::TaskReceiver::from(rx);
         for index in 0..CAPACITY {
             tx.try_send(task(&format!("pre-{index}"), 5)).expect("fits");
         }
@@ -2128,7 +2094,8 @@ mod tests {
         const CAPACITY: usize = 4;
         const ROUNDS: usize = 64;
 
-        let (tx, mut rx) = mpsc::channel::<AgentTask>(CAPACITY);
+        let (tx, rx) = mpsc::channel::<AgentTask>(CAPACITY);
+        let mut rx = crate::bus::TaskReceiver::from(rx);
         let mut queue = PriorityQueue::default();
         let mut arrival = 0u64;
 
@@ -2169,7 +2136,8 @@ mod tests {
         // whole channel's worth on top of the backlog; a step bounded by the
         // channel capacity admits only the free slot and leaves the rest.
         const CAPACITY: usize = 4;
-        let (tx, mut rx) = mpsc::channel::<AgentTask>(CAPACITY);
+        let (tx, rx) = mpsc::channel::<AgentTask>(CAPACITY);
+        let mut rx = crate::bus::TaskReceiver::from(rx);
         let mut queue = PriorityQueue::default();
         let mut arrival = 0u64;
 
@@ -2197,7 +2165,8 @@ mod tests {
 
     #[test]
     fn a_closed_channel_is_drained_before_the_close_is_reported() {
-        let (tx, mut rx) = mpsc::channel::<AgentTask>(4);
+        let (tx, rx) = mpsc::channel::<AgentTask>(4);
+        let mut rx = crate::bus::TaskReceiver::from(rx);
         tx.try_send(task("buffered", 5)).expect("fits");
         drop(tx);
 
@@ -2208,7 +2177,7 @@ mod tests {
         // same step: the read budget never strands a queued task.
         assert!(admit_ready(&mut rx, &mut queue, &mut arrival));
         assert_eq!(
-            queue.pop().map(|task| task.text),
+            queue.pop().map(|task| task.text.clone()),
             Some("buffered".to_string())
         );
 
@@ -2404,6 +2373,7 @@ enabled = true
             delivery_id,
             attempt: 1,
             queue_lease: None,
+            workflow: None,
         };
         let clone = request.clone();
         assert_eq!(clone.delivery_id, delivery_id);

@@ -36,7 +36,7 @@ pub const DEFAULT_QUEUE_CAPACITY: usize = 1024;
 #[derive(Debug)]
 pub struct BusReceivers {
     /// Queued tasks, in submission order.
-    pub tasks: mpsc::Receiver<AgentTask>,
+    pub tasks: mpsc::Receiver<crate::bus::QueueWorkItem>,
     /// Task events written by the bus (T004 writes `Queued`/`seq = 1`).
     pub events: mpsc::Receiver<TaskEvent>,
 }
@@ -53,7 +53,7 @@ pub struct BusReceivers {
 #[derive(Clone)]
 pub struct MemoryBus {
     registry: Arc<EndpointRegistry>,
-    tasks: mpsc::Sender<AgentTask>,
+    tasks: mpsc::Sender<crate::bus::QueueWorkItem>,
     events: Arc<dyn EventSink>,
     clock: Clock,
 }
@@ -115,7 +115,7 @@ impl MemoryBus {
         capacity: usize,
         clock: Clock,
         events: Arc<dyn EventSink>,
-    ) -> (Self, mpsc::Receiver<AgentTask>) {
+    ) -> (Self, mpsc::Receiver<crate::bus::QueueWorkItem>) {
         let (tasks_tx, tasks_rx) = mpsc::channel(capacity);
         let bus = Self {
             registry,
@@ -142,6 +142,22 @@ impl MemoryBus {
 }
 
 impl Bus for MemoryBus {
+    fn enqueue_admitted_workflow<'a>(
+        &'a self,
+        work: crate::bus::PreAdmittedWorkflow,
+    ) -> BusFuture<'a, Result<(), BusError>> {
+        Box::pin(async move {
+            self.registry.validate_target(work.task.to_agent)?;
+            let permit = self.tasks.try_reserve().map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => BusError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => BusError::TaskChannelClosed,
+            })?;
+            let event = work.queued_event.clone();
+            permit.send(crate::bus::QueueWorkItem::Workflow(Box::new(work)));
+            self.events.emit(event).await
+        })
+    }
+
     fn submit<'a>(&'a self, task: AgentTask) -> BusFuture<'a, Result<(), BusError>> {
         Box::pin(async move {
             // 1. Validate the target (unknown -> disabled -> unaddressable).
@@ -150,7 +166,7 @@ impl Bus for MemoryBus {
             // 2. Enqueue the whole task, unchanged (priority included; ordering
             //    by priority is the T005 consumer's responsibility).
             let task_id = task.task_id;
-            self.tasks.try_send(task).map_err(|err| match err {
+            self.tasks.try_send(task.into()).map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => BusError::QueueFull,
                 mpsc::error::TrySendError::Closed(_) => BusError::TaskChannelClosed,
             })?;

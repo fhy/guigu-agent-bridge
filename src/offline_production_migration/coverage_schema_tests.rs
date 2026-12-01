@@ -92,7 +92,10 @@ async fn coverage_schema_additive_new_discovery_and_old_binary_refusal() {
     old.run(&pool).await.unwrap();
     assert!(super::check_runtime_discovery(&db).is_ok());
     let before:Vec<(String,String)>=sqlx::query_as("SELECT name,sql FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").fetch_all(&pool).await.unwrap();
-    storage::migrate(&pool).await.unwrap();
+    super::verification::embedded_through(26)
+        .run(&pool)
+        .await
+        .unwrap();
     assert!(super::check_runtime_discovery(&db).is_ok());
     let after:Vec<(String,String)>=sqlx::query_as("SELECT name,sql FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='matrix_recovery_coverage' ORDER BY name").fetch_all(&pool).await.unwrap();
     assert_eq!(before, after);

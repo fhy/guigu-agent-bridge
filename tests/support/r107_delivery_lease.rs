@@ -96,6 +96,7 @@ impl Setup {
                     delivery_id: DeliveryId::generate(),
                     attempt: 1,
                     queue_lease: None,
+                    workflow: None,
                 })
                 .await
         })

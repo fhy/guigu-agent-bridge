@@ -155,6 +155,7 @@ async fn f3_preserve_helper_zero_mutation_contract() {
     let (tx, _rx) = tokio::sync::oneshot::channel();
     let pending = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let value = PendingLease {
+        queue: None,
         lease: lease.clone(),
         claimed: tx,
         preserved: false,

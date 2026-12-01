@@ -147,6 +147,8 @@ pub struct MatrixTransportConfig {
     pub sync_capacity: usize,
     /// Ordinary-message allowlist. Empty is deny-all.
     pub allowed_users: Vec<String>,
+    /// Explicit workflow authority, independent of chat and admin permissions.
+    pub workflow_principals: Vec<WorkflowPrincipalConfig>,
     /// Hot-reloadable routing declarations.
     pub routes: MatrixRoutesConfig,
     /// Admin user allowlist. Empty is deny-all.
@@ -157,6 +159,15 @@ pub struct MatrixTransportConfig {
     pub crypto_store_path: Option<PathBuf>,
     /// Local operator permission to use this device and store; not owner verification.
     pub device_trusted: bool,
+}
+
+/// Exact Matrix sender to declared workflow endpoint/role binding.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowPrincipalConfig {
+    pub user_id: String,
+    pub agent_id: String,
+    pub role: crate::models::WorkflowRole,
 }
 
 /// Matrix routing declarations, kept free of matrix-sdk types.
@@ -510,6 +521,8 @@ struct RawMatrix {
     #[serde(default)]
     allowed_users: Vec<String>,
     #[serde(default)]
+    workflow_principals: Vec<WorkflowPrincipalConfig>,
+    #[serde(default)]
     routes: RawMatrixRoutes,
     #[serde(default)]
     admin_users: Vec<String>,
@@ -532,6 +545,7 @@ impl Default for RawMatrix {
             monitor_room: String::new(),
             sync_capacity: default_matrix_sync_capacity(),
             allowed_users: Vec::new(),
+            workflow_principals: Vec::new(),
             routes: RawMatrixRoutes::default(),
             admin_users: Vec::new(),
             admin_rooms: Vec::new(),
@@ -1343,6 +1357,7 @@ fn build_matrix(raw: RawMatrix) -> Result<MatrixTransportConfig, ConfigError> {
         monitor_room: raw.monitor_room,
         sync_capacity: raw.sync_capacity,
         allowed_users: raw.allowed_users,
+        workflow_principals: raw.workflow_principals,
         routes: MatrixRoutesConfig {
             aliases: raw.routes.aliases,
             rooms: raw.routes.rooms,

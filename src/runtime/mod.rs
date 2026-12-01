@@ -13,9 +13,7 @@ use crate::{
         FinalizeResult, LifecycleResult, PreparedExecution, QueueLeaseContext, TaskDispatcher,
         TaskLifecycle,
     },
-    models::{
-        AgentTask, DeliveryId, EndpointId, EventId, TaskEvent, TaskEventPayload, TaskId, TaskStatus,
-    },
+    models::{DeliveryId, EndpointId, EventId, TaskEvent, TaskEventPayload, TaskId, TaskStatus},
     storage::StorageError,
 };
 use chrono::{DateTime, Utc};
@@ -122,7 +120,7 @@ impl std::fmt::Display for PolicyLimit {
 pub struct Lease {
     pub resource: ExecutionResourceKey,
     pub task_id: TaskId,
-    owner: Uuid,
+    pub(crate) owner: Uuid,
     pub fence: u64,
     pub expires_at: DateTime<Utc>,
 }
@@ -194,6 +192,7 @@ pub struct RecoverySnapshot {
 
 #[derive(Clone)]
 pub struct SqliteRuntimeStore {
+    queue: Option<QueueLeaseContext>,
     pool: SqlitePool,
     recovery: Option<crate::storage::recovery_eligibility::RecoveryScope>,
 }
@@ -224,6 +223,7 @@ impl SqliteRuntimeStore {
         Self {
             pool,
             recovery: None,
+            queue: None,
         }
     }
 
@@ -231,7 +231,29 @@ impl SqliteRuntimeStore {
         pool: SqlitePool,
         recovery: Option<crate::storage::recovery_eligibility::RecoveryScope>,
     ) -> Self {
-        Self { pool, recovery }
+        Self {
+            pool,
+            recovery,
+            queue: None,
+        }
+    }
+
+    pub(crate) fn with_queue(mut self, queue: Option<QueueLeaseContext>) -> Self {
+        self.queue = queue;
+        self
+    }
+
+    async fn validate_queue(
+        &self,
+        c: &mut sqlx::SqliteConnection,
+        now: DateTime<Utc>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(queue) = &self.queue {
+            crate::storage::validate_workflow_queue(c, queue, "running", true, &ts(now))
+                .await
+                .map_err(|_| RuntimeError::Fenced)?;
+        }
+        Ok(())
     }
 
     pub async fn lease_for_task(
@@ -331,6 +353,12 @@ impl SqliteRuntimeStore {
                 }
                 "recovery_needed" => AcquireOutcome::RecoveryNeeded,
                 "released" => {
+                    crate::storage::session_binding_history::released_slot(
+                        &mut tx,
+                        self.recovery.as_ref(),
+                        &resource.to_string(),
+                    )
+                    .await?;
                     let old: i64 = row.try_get("fence").map_err(|_| RuntimeError::Malformed)?;
                     let fence = u64::try_from(old)
                         .ok()
@@ -387,6 +415,7 @@ impl SqliteRuntimeStore {
         }
         let expires = add(now, ttl)?;
         let mut tx = self.transaction().await?;
+        self.validate_queue(&mut tx, now).await?;
         let mutation = self
             .prepare(&mut tx, "execution_leases", &lease.resource.to_string())
             .await?;
@@ -447,11 +476,33 @@ impl SqliteRuntimeStore {
         disposition: ReleaseDisposition,
         now: DateTime<Utc>,
     ) -> Result<(), RuntimeError> {
+        if disposition == ReleaseDisposition::RecoveryNeeded
+            && let Some(context) = &self.queue
+            && let Some((binding, session)) = context.binding.get()
+        {
+            let reliability = match self.recovery.clone() {
+                Some(scope) => {
+                    crate::storage::ReliabilityStore::with_recovery(self.pool.clone(), scope)
+                }
+                None => crate::storage::ReliabilityStore::new(self.pool.clone()),
+            };
+            reliability
+                .mark_workflow_recovery(context, session, binding, &ts(now))
+                .await
+                .map_err(|_| RuntimeError::Fenced)?;
+            return Ok(());
+        }
         let state = match disposition {
             ReleaseDisposition::Released => "released",
             ReleaseDisposition::RecoveryNeeded => "recovery_needed",
         };
         let mut tx = self.transaction().await?;
+        if let Some(context) = &self.queue {
+            crate::storage::validate_workflow_queue(&mut tx, context, "running", false, &ts(now))
+                .await
+                .map_err(|_| RuntimeError::Fenced)?;
+        }
+
         let mutation = self
             .prepare(&mut tx, "execution_leases", &lease.resource.to_string())
             .await?;
@@ -877,6 +928,11 @@ impl SqliteRuntimeStore {
         observed_bytes: u64,
         now: DateTime<Utc>,
     ) -> Result<(), RuntimeError> {
+        if state == ContinuationState::RecoveryNeeded && self.queue.is_some() {
+            return self
+                .release(lease, ReleaseDisposition::RecoveryNeeded, now)
+                .await;
+        }
         let current: Option<String> =
             sqlx::query_scalar("SELECT runtime_generation FROM task_continuations WHERE task_id=?")
                 .bind(lease.task_id.to_string())
@@ -952,7 +1008,7 @@ impl SqliteRuntimeStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn finalize_terminal(
+    pub(crate) async fn finalize_terminal(
         &self,
         lease: &Lease,
         revision: u64,
@@ -996,6 +1052,21 @@ impl SqliteRuntimeStore {
             return Ok(FinalizeResult::Fenced);
         }
         let mut tx = self.transaction().await?;
+        if let Some(context) = &self.queue
+            && crate::storage::confirmed_workflow_terminal(
+                &mut tx,
+                context,
+                event,
+                generation,
+                revision,
+                self.recovery.as_ref(),
+            )
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(FinalizeResult::AlreadyTerminal);
+        }
+        self.validate_queue(&mut tx, now).await?;
         let continuation_mutation = self
             .prepare(&mut tx, "task_continuations", &lease.task_id.to_string())
             .await?;
@@ -1197,6 +1268,15 @@ impl SqliteRuntimeStore {
             )
             .await?;
         }
+        if let Some(queue) = &self.queue {
+            crate::storage::complete_workflow_terminal(
+                &mut tx,
+                queue,
+                self.recovery.as_ref(),
+                &ts(now),
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(FinalizeResult::Committed)
     }
@@ -1206,9 +1286,12 @@ impl SqliteRuntimeStore {
     }
 
     pub async fn counts_at(&self, now: DateTime<Utc>) -> Result<RuntimeCounts, RuntimeError> {
-        let (mut transaction, contained) = crate::storage::recovery_eligibility::writer::begin_contained_read(
-            &self.pool, self.recovery.as_ref(),
-        ).await?;
+        let (mut transaction, contained) =
+            crate::storage::recovery_eligibility::writer::begin_contained_read(
+                &self.pool,
+                self.recovery.as_ref(),
+            )
+            .await?;
         let result = async {
             let row=sqlx::query("SELECT (SELECT count(*) FROM execution_leases WHERE state='active') active_leases,(SELECT count(*) FROM execution_leases WHERE state='active' AND expires_at<=?) expired_leases,(SELECT count(*) FROM execution_leases WHERE state='recovery_needed') recovery_leases,(SELECT count(*) FROM task_continuations WHERE state='ready') ready_turns,(SELECT count(*) FROM task_continuations WHERE state='in_flight') in_flight_turns").bind(ts(now)).fetch_one(&mut *transaction).await?;
             let mut recovery_backlog = 0;
@@ -1245,9 +1328,12 @@ impl SqliteRuntimeStore {
         if limit == 0 {
             return Ok(RecoverySnapshot::default());
         }
-        let (mut transaction, contained) = crate::storage::recovery_eligibility::writer::begin_contained_read(
-            &self.pool, self.recovery.as_ref(),
-        ).await?;
+        let (mut transaction, contained) =
+            crate::storage::recovery_eligibility::writer::begin_contained_read(
+                &self.pool,
+                self.recovery.as_ref(),
+            )
+            .await?;
         let result = async {
             let ready = sqlx::query(
                 "SELECT task_id FROM task_continuations WHERE state='ready' ORDER BY task_id LIMIT ?",
@@ -1309,95 +1395,6 @@ impl SqliteTaskLifecycle {
 }
 
 impl TaskLifecycle for SqliteTaskLifecycle {
-    fn claim_queue<'a>(
-        &'a self,
-        task: &'a AgentTask,
-    ) -> BusFuture<'a, Result<Option<QueueLeaseContext>, DispatchError>> {
-        Box::pin(async move {
-            let now = Utc::now().to_rfc3339();
-            let mut tx = self
-                .pool
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(runtime_dispatch_error)?;
-            let row = sqlx::query("SELECT q.queue_id,q.revision,l.resource_key,l.owner_token,l.fence,l.expires_at FROM agent_work_queue q JOIN execution_leases l ON l.task_id=q.task_id AND l.state='active' AND l.expires_at>? WHERE q.task_id=? AND q.state='queued' AND q.send_started=0 ORDER BY q.sequence LIMIT 1")
-                .bind(&now).bind(task.task_id.to_string()).fetch_optional(&mut *tx).await.map_err(runtime_dispatch_error)?;
-            let Some(row) = row else {
-                tx.rollback().await.ok();
-                return Ok(None);
-            };
-            let queue_id: String = row.try_get("queue_id").map_err(runtime_dispatch_error)?;
-            let revision: i64 = row.try_get("revision").map_err(runtime_dispatch_error)?;
-            let owner: String = row.try_get("owner_token").map_err(runtime_dispatch_error)?;
-            let fence: i64 = row.try_get("fence").map_err(runtime_dispatch_error)?;
-            let lease_refresh = sqlx::query("UPDATE execution_leases SET heartbeat_at=?,expires_at=? WHERE resource_key=? AND task_id=? AND owner_token=? AND fence=? AND state='active' AND expires_at>?")
-                .bind(&now).bind((Utc::now() + chrono::Duration::seconds(30)).to_rfc3339()).bind(row.try_get::<String, _>("resource_key").map_err(runtime_dispatch_error)?).bind(task.task_id.to_string()).bind(&owner).bind(fence).bind(&now).execute(&mut *tx).await.map_err(runtime_dispatch_error)?;
-            if lease_refresh.rows_affected() != 1 {
-                tx.rollback().await.ok();
-                return Err(runtime_dispatch_error("queue lease expired"));
-            }
-            let changed = sqlx::query("UPDATE agent_work_queue SET state='claimed',revision=revision+1,claimed_at=?,runtime_owner=?,owner_fence=?,updated_at=? WHERE queue_id=? AND state='queued' AND revision=? AND send_started=0")
-                .bind(&now).bind(&owner).bind(fence).bind(&now).bind(queue_id).bind(revision).execute(&mut *tx).await.map_err(runtime_dispatch_error)?;
-            if changed.rows_affected() != 1 {
-                tx.rollback().await.ok();
-                return Err(runtime_dispatch_error("queue claim conflict"));
-            }
-            let context = QueueLeaseContext {
-                resource_key: row
-                    .try_get("resource_key")
-                    .map_err(runtime_dispatch_error)?,
-                runtime_owner: owner,
-                owner_fence: fence,
-                expires_at: row.try_get("expires_at").map_err(runtime_dispatch_error)?,
-            };
-            tx.commit().await.map_err(runtime_dispatch_error)?;
-            Ok(Some(context))
-        })
-    }
-
-    fn mark_queue_send_started<'a>(
-        &'a self,
-        task: &'a AgentTask,
-        lease: &'a QueueLeaseContext,
-    ) -> BusFuture<'a, Result<(), DispatchError>> {
-        Box::pin(async move {
-            let now = Utc::now().to_rfc3339();
-            let mut tx = self
-                .pool
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(runtime_dispatch_error)?;
-            let changed = sqlx::query("UPDATE agent_work_queue SET state='running',send_started=1,revision=revision+1,updated_at=? WHERE task_id=? AND state='claimed' AND send_started=0 AND runtime_owner=? AND owner_fence=? AND EXISTS (SELECT 1 FROM execution_leases l WHERE l.resource_key=? AND l.task_id=? AND l.owner_token=? AND l.fence=? AND l.state='active' AND l.expires_at>?)")
-                .bind(&now).bind(task.task_id.to_string()).bind(&lease.runtime_owner).bind(lease.owner_fence).bind(&lease.resource_key).bind(task.task_id.to_string()).bind(&lease.runtime_owner).bind(lease.owner_fence).bind(&now).execute(&mut *tx).await.map_err(runtime_dispatch_error)?;
-            if changed.rows_affected() == 1 {
-                tx.commit().await.map_err(runtime_dispatch_error)?;
-                Ok(())
-            } else {
-                tx.rollback().await.ok();
-                Err(runtime_dispatch_error("queue send-start fenced"))
-            }
-        })
-    }
-
-    fn renew_queue_lease<'a>(
-        &'a self,
-        task: &'a AgentTask,
-        lease: &'a QueueLeaseContext,
-    ) -> BusFuture<'a, Result<(), DispatchError>> {
-        Box::pin(async move {
-            let now = Utc::now();
-            let expires = now + chrono::Duration::seconds(30);
-            let stamp = now.to_rfc3339();
-            let changed = sqlx::query("UPDATE execution_leases SET heartbeat_at=?,expires_at=? WHERE resource_key=? AND task_id=? AND owner_token=? AND fence=? AND state='active' AND expires_at>?")
-                .bind(&stamp).bind(expires.to_rfc3339()).bind(&lease.resource_key).bind(task.task_id.to_string()).bind(&lease.runtime_owner).bind(lease.owner_fence).bind(&stamp).execute(&self.pool).await.map_err(runtime_dispatch_error)?;
-            if changed.rows_affected() == 1 {
-                Ok(())
-            } else {
-                Err(runtime_dispatch_error("queue lease renewal fenced"))
-            }
-        })
-    }
-
     fn transition<'a>(
         &'a self,
         event: &'a crate::models::TaskEvent,
@@ -1688,6 +1685,7 @@ impl RuntimeTimer for TokioRuntimeTimer {
 
 struct PendingLease {
     lease: Lease,
+    queue: Option<QueueLeaseContext>,
     claimed: tokio::sync::oneshot::Sender<()>,
     preserved: bool,
 }
@@ -2573,6 +2571,57 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                     ));
                 }
             };
+            let queue_store = match self.store.recovery.clone() {
+                Some(scope) => {
+                    crate::storage::ReliabilityStore::with_recovery(self.store.pool.clone(), scope)
+                }
+                None => crate::storage::ReliabilityStore::new(self.store.pool.clone()),
+            };
+            let queue = if let Some(identity) = request.workflow {
+                if identity.task_id != request.task.task_id
+                    || identity.delivery_id != request.delivery_id
+                    || identity.attempt != request.attempt
+                {
+                    let _ = self
+                        .store
+                        .release(&lease, ReleaseDisposition::Released, self.clock.now())
+                        .await;
+                    return Err(self.refuse_before_delivery(
+                        request.task.task_id,
+                        "workflow identity mismatch",
+                    ));
+                }
+                let claimed = queue_store
+                    .claim_workflow_queue(identity, &lease, &ts(self.clock.now()))
+                    .await;
+                let started = match claimed {
+                    Ok(context) => {
+                        queue_store
+                            .start_workflow_queue(&context, &ts(self.clock.now()))
+                            .await
+                    }
+                    Err(error) => Err(error),
+                };
+                match started {
+                    Ok(context) => Some(context),
+                    Err(_) => {
+                        let _ = self
+                            .store
+                            .release(&lease, ReleaseDisposition::RecoveryNeeded, self.clock.now())
+                            .await;
+                        return Err(self.refuse_before_delivery(
+                            request.task.task_id,
+                            "workflow queue claim refused",
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let request = DispatchRequest {
+                queue_lease: queue.as_ref(),
+                ..request
+            };
             if let Err(error) = self
                 .store
                 .claim_workspaces(&lease, &self.workspace_paths)
@@ -2588,13 +2637,19 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                 }
                 return Err(Self::execution_error(error));
             }
-            if let Err(error) = self.deliver_with_renewal(request.clone(), &mut lease).await {
+            let mut delivery_owner = self.clone();
+            delivery_owner.store = delivery_owner.store.clone().with_queue(queue.clone());
+            if let Err(error) = delivery_owner
+                .deliver_with_renewal(request.clone(), &mut lease)
+                .await
+            {
                 self.pending
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(
                         request.task.task_id,
                         PendingLease {
+                            queue: queue.clone(),
                             lease,
                             claimed: tokio::sync::oneshot::channel().0,
                             preserved: false,
@@ -2626,6 +2681,7 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                     .insert(
                         request.task.task_id,
                         PendingLease {
+                            queue: queue.clone(),
                             lease,
                             claimed: tokio::sync::oneshot::channel().0,
                             preserved: false,
@@ -2641,6 +2697,7 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                 .insert(
                     request.task.task_id,
                     PendingLease {
+                        queue: queue.clone(),
                         lease: lease.clone(),
                         claimed,
                         preserved: false,
@@ -2653,7 +2710,7 @@ impl TaskDispatcher for LeasedAcpDispatcher {
             let pending = Arc::clone(&self.pending);
             let active = Arc::clone(&self.active);
             let dispatcher = self.dispatcher.clone();
-            let store = self.store.clone();
+            let store = self.store.clone().with_queue(queue.clone());
             let clock = Arc::clone(&self.clock);
             let timer = Arc::clone(&self.timer);
             let reap_results = Arc::clone(&self.reap_results);
@@ -2672,14 +2729,26 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                             let _ = command.response.send(Err(DispatchError::RecoveryNeeded));
                             return;
                         };
-                        if !reap_with_override(&dispatcher, &reap_results).await {
+                        let bound = store.queue.as_ref().and_then(|q|q.binding.get().map(|(b,_)|(q,b)));
+                        let workflow_reap = if command.reap_only {
+                            if let Some((_,binding))=bound {dispatcher.reap_workflow_binding(binding).await} else {None}
+                        } else {None};
+                        let reaped = if command.reap_only && bound.is_some() {workflow_reap.is_some()} else {reap_with_override(&dispatcher,&reap_results).await};
+                        if !reaped {
                             let _ = Self::preserve_uncertain_pending(&pending, task_id, entry).await;
                             let _ = command.response.send(Err(DispatchError::RecoveryNeeded));
                             return;
                         }
                         let lease = entry.lease;
                         if command.reap_only {
-                            let result = store.release(&lease, ReleaseDisposition::Released, clock.now()).await;
+                            let result = async {
+                                store.release(&lease, ReleaseDisposition::Released, clock.now()).await?;
+                                if let (Some((context,binding)),Some(proof))=(bound,workflow_reap) {
+                                    let reliability=match store.recovery.clone() {Some(scope)=>crate::storage::ReliabilityStore::with_recovery(store.pool.clone(),scope),None=>crate::storage::ReliabilityStore::new(store.pool.clone())};
+                                    reliability.reap_workflow_binding(context,binding,&proof,&ts(clock.now())).await.map_err(|_|RuntimeError::Fenced)?;
+                                }
+                                Ok::<(),RuntimeError>(())
+                            }.await;
                             let response = result.map(|_| FinalizationCapability { task_id, command: None }).map_err(|_| DispatchError::RecoveryNeeded);
                             let _ = command.response.send(response);
                             return;
@@ -2806,6 +2875,23 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&request.task.task_id)
                 .ok_or(DispatchError::RecoveryNeeded)?;
+            if let Some(context) = pending.queue.as_ref() {
+                // A queue ACK uncertainty is not an ordinary pre-prompt failure.
+                // Keep the exact immutable binding and stop automatic terminal replay.
+                let _ = self.dispatcher.shutdown_reaped().await;
+                let store = self.store.clone().with_queue(Some(context.clone()));
+                let _ = store
+                    .release(
+                        &pending.lease,
+                        ReleaseDisposition::RecoveryNeeded,
+                        self.clock.now(),
+                    )
+                    .await;
+                let _ =
+                    Self::preserve_uncertain_pending(&self.pending, request.task.task_id, pending)
+                        .await;
+                return Err(DispatchError::RecoveryNeeded);
+            }
             let reaped = self.shutdown_reaped().await;
             tracing::warn!(
                 task_id = %request.task.task_id,
@@ -2863,10 +2949,13 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                 .remove(&request.task.task_id);
             let _ = pending.claimed.send(());
             let task = request.task.clone();
+            let workflow = request.workflow.cloned();
+            let queue = pending.queue.clone();
             let target = request.target.clone();
             let delivery_id = request.delivery_id;
             let attempt = request.attempt;
-            let dispatcher = self.clone();
+            let mut dispatcher = self.clone();
+            dispatcher.store = dispatcher.store.clone().with_queue(queue.clone());
             let pending_lease = pending.lease.clone();
             let (result_tx, result_rx) = tokio::sync::oneshot::channel();
             let (cancel_tx, mut cancel_rx) = tokio::sync::mpsc::channel(1);
@@ -2880,7 +2969,8 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                     target: &target,
                     delivery_id,
                     attempt,
-                    queue_lease: None,
+                    queue_lease: queue.as_ref(),
+                    workflow: workflow.as_ref(),
                 };
                 let outcome = dispatcher
                     .execute_loop(&owned, pending_lease.clone(), true, &mut cancel_rx)

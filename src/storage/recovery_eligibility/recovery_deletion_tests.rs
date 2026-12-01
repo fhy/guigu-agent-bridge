@@ -177,7 +177,7 @@ async fn r141_g15r1_forward_migration_preserves_receipt() {
     for (version, checksum) in &sums {
         assert_eq!(checksum.as_slice(), embedded.iter().find(|m| m.version == *version).unwrap().checksum.as_ref());
     }
-    crate::storage::migrate(&f.pool).await.unwrap();
+    through_27(&f.pool).await;
     for pass in 0..2 {
         assert_eq!(all_rows(&f.pool).await, before);
         assert_eq!(schema(&f.pool).await, old_schema);
@@ -188,12 +188,35 @@ async fn r141_g15r1_forward_migration_preserves_receipt() {
             .fetch_one(&f.pool).await.unwrap();
         assert!(guard.contains("claim.state='recovery_needed'") && guard.contains("lease.state='released'"));
         bootstrap_nonadmin(&f.pool, false).await.unwrap();
-        if pass == 0 { crate::storage::migrate(&f.pool).await.unwrap(); }
+        if pass == 0 {
+            through_27(&f.pool).await;
+        }
     }
     cleanup(f, "schema26->27 and repeated migrate: data/checksums/other schema unchanged").await;
     let fresh = fixture().await;
-    assert_eq!(sqlx::query_scalar::<_, i64>("SELECT max(version) FROM _sqlx_migrations")
-        .fetch_one(&fresh.pool).await.unwrap(), 27);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT max(version) FROM _sqlx_migrations")
+            .fetch_one(&fresh.pool)
+            .await
+            .unwrap(),
+        crate::storage::pool::migration_contract().len() as i64
+    );
     bootstrap_nonadmin(&fresh.pool, false).await.unwrap();
-    cleanup(fresh, "fresh complete schema27").await;
+    cleanup(fresh, "fresh complete embedded schema").await;
+}
+
+async fn through_27(pool: &SqlitePool) {
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            sqlx::migrate!("./migrations")
+                .iter()
+                .filter(|m| m.version <= 27)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    }
+    .run(pool)
+    .await
+    .unwrap();
 }

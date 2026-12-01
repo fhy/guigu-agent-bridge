@@ -162,6 +162,17 @@ impl ReliabilityStore {
             tx.rollback().await?;
             return Err(ReliabilityError::WorkflowConflict);
         }
+        let workflow_binding: i64=sqlx::query_scalar("SELECT count(*) FROM session_owner_bindings b JOIN agent_work_queue q ON q.task_id=b.task_id AND q.delivery_id=b.delivery_id WHERE q.queue_id=?").bind(&id).fetch_one(&mut *tx).await?;
+        if workflow_binding != 0 && row.try_get::<i64, _>("send_started")? != 0 {
+            let changed=sqlx::query("UPDATE agent_work_queue SET state='recovery_needed',revision=revision+1,reason='reaped_result_unresolved',updated_at=? WHERE queue_id=? AND revision=? AND runtime_owner=? AND owner_fence=? AND state IN ('claimed','running')")
+                .bind(now).bind(&id).bind(rev).bind(owner_token).bind(owner_fence).execute(&mut *tx).await?;
+            if changed.rows_affected() != 1 {
+                return Err(ReliabilityError::WorkflowConflict);
+            }
+            writer::complete_mutation(&mut tx, self.recovery.as_ref(), mutation).await?;
+            tx.commit().await?;
+            return Ok("recovery_needed");
+        }
         let live: i64 = sqlx::query_scalar("SELECT count(*) FROM execution_leases WHERE resource_key=? AND task_id=? AND owner_token=? AND fence=? AND state='active' AND expires_at>?")
             .bind(resource_key).bind(task_id).bind(owner_token).bind(owner_fence).bind(now).fetch_one(&mut *tx).await?;
         if live != 0 {
