@@ -1,6 +1,6 @@
 //! Classified containment inside the caller's publication transaction.
-use super::*;
 use super::super::lineage;
+use super::*;
 use crate::storage::recovery_eligibility::{EffectDomain, deletion, require_lineage};
 
 async fn remove_workspaces(
@@ -15,12 +15,18 @@ async fn remove_workspaces(
         if inventory::snapshot(c, &row).await?.digest != ws.digest {
             return Err(refused());
         }
-        deletion::record(c, &s.context(), &row, deletion::ReleaseEvidence {
-            owner: &id.lease_owner,
-            task: &id.task_id,
-            fence: id.lease_fence,
-            authority: None,
-        }).await?;
+        deletion::record(
+            c,
+            &s.context(),
+            &row,
+            deletion::ReleaseEvidence {
+                owner: &id.lease_owner,
+                task: &id.task_id,
+                fence: id.lease_fence,
+                authority: None,
+            },
+        )
+        .await?;
         delete_workspace(c, inputs, ws).await?;
     }
     Ok(())
@@ -40,7 +46,11 @@ async fn transition(
     lineage::complete(c, s, mutation).await?;
     let disposition = text_identity("delivery_dispositions", &id.delivery_id)?;
     let mutation = lineage::prepare(c, s, &disposition).await?;
-    update_disposition(c, inputs).await?;
+    if inputs.workflow.is_some() {
+        super::super::workflow::disposition(c, inputs).await?;
+    } else {
+        update_disposition(c, inputs).await?;
+    }
     lineage::complete(c, s, mutation).await?;
     if inputs.continuation.is_some() {
         let continuation = text_identity("task_continuations", &id.task_id)?;
@@ -52,7 +62,11 @@ async fn transition(
     let mutation = lineage::prepare(c, s, &lease).await?;
     release_lease(c, inputs, now).await?;
     lineage::complete(c, s, mutation).await?;
-    remove_workspaces(c, s, inputs).await
+    remove_workspaces(c, s, inputs).await?;
+    if inputs.workflow.is_some() {
+        super::super::workflow::transition(c, s, inputs, now).await?;
+    }
+    Ok(())
 }
 
 async fn preflight(
@@ -99,8 +113,15 @@ pub(crate) async fn contain_and_readback(
         _ => return Err(refused()),
     }
     let actual = inputs::read_inputs_for_containment(
-        connection, owner, &expected.attempt.identity.delivery_id,
-    ).await?;
-    verify_contained_shape(&actual, owner)?;
+        connection,
+        owner,
+        &expected.attempt.identity.delivery_id,
+    )
+    .await?;
+    if actual.workflow.is_some() {
+        super::super::workflow::contained(&actual, owner)?;
+    } else {
+        verify_contained_shape(&actual, owner)?;
+    }
     Ok(actual)
 }

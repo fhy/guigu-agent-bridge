@@ -39,6 +39,7 @@ pub(crate) struct Attempt {
     pub lease_expires_at: String,
 }
 
+#[derive(Clone)]
 struct Core {
     delivery_id: String,
     task_id: String,
@@ -57,10 +58,11 @@ struct Core {
     admission_revision: i64,
 }
 
-async fn check_core(
+async fn check_core_impl(
     connection: &mut SqliteConnection,
     owner: &Owner,
     delivery_id: &str,
+    workflow: Option<&workflow::Association>,
 ) -> Result<Core, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT d.delivery_id, d.task_id, d.attempt, d.target_endpoint_id, d.acknowledged_at,
@@ -103,21 +105,25 @@ async fn check_core(
     let adm_state: &str = row.try_get("adm_state")?;
     let adm_revision: i64 = row.try_get("adm_revision")?;
     let runtime_instance: Option<String> = row.try_get("runtime_instance")?;
-    let delivery_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM deliveries WHERE task_id = ?",
-    )
-    .bind(&task_id)
-    .fetch_one(&mut *connection)
-    .await?;
+    let delivery_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM deliveries WHERE task_id = ?")
+            .bind(&task_id)
+            .fetch_one(&mut *connection)
+            .await?;
     if delivery_count != 1 {
         return Err(state::refuse("post-ack-association"));
     }
-    let acknowledged_at = acknowledged_at
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| state::refuse("post-ack-association"))?;
+    let acknowledged_at = if workflow.is_some() {
+        acknowledged_at.unwrap_or_default()
+    } else {
+        acknowledged_at
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| state::refuse("post-ack-association"))?
+    };
     if !matches!(disp_state, "acknowledged" | "outcome_unknown")
-        || session_id.as_deref().is_none_or(str::is_empty)
-        || fingerprint.as_deref().is_none_or(str::is_empty)
+        || (workflow.is_none()
+            && (session_id.as_deref().is_none_or(str::is_empty)
+                || fingerprint.as_deref().is_none_or(str::is_empty)))
         || transport != "acp"
         || endpoint_id != to_agent
         || !matches!(adm_state, "dispatching" | "running" | "recovery_needed")
@@ -127,7 +133,7 @@ async fn check_core(
     {
         return Err(state::refuse("post-ack-association"));
     }
-    Ok(Core {
+    let mut core = Core {
         delivery_id,
         task_id,
         attempt,
@@ -135,15 +141,27 @@ async fn check_core(
         conversation_id,
         task_version,
         acknowledged_at,
-        fingerprint: fingerprint.unwrap(),
-        session_id: session_id.unwrap(),
+        fingerprint: fingerprint.unwrap_or_default(),
+        session_id: session_id.unwrap_or_default(),
         disposition_state: disp_state.to_owned(),
         disposition_reason: reason_code,
         disposition_reap_status: reap_status,
         disposition_reap_at: reap_at,
         admission_state: adm_state.to_owned(),
         admission_revision: adm_revision,
-    })
+    };
+    if let Some(a) = workflow {
+        workflow::core(&mut core, a)?;
+    }
+    Ok(core)
+}
+
+async fn check_core(
+    c: &mut SqliteConnection,
+    owner: &Owner,
+    delivery: &str,
+) -> state::Result<Core> {
+    check_core_impl(c, owner, delivery, None).await
 }
 
 async fn check_evidence(
@@ -315,12 +333,26 @@ async fn read_attempt_impl(
     delivery_id: &str,
     mode: ReadMode,
 ) -> super::state::Result<Attempt> {
-    let core = check_core(connection, owner, delivery_id).await?;
-    let identity = check_evidence(connection, &core, owner).await?;
+    let workflow = workflow::read(connection, owner, delivery_id, mode).await?;
+    let core = check_core_impl(connection, owner, delivery_id, workflow.as_ref()).await?;
+    let identity = if let Some(a) = &workflow {
+        let evidence_core = Core {
+            fingerprint: a
+                .identity
+                .serialize()
+                .map_err(|_| state::refuse("workflow-identity"))?,
+            ..core.clone()
+        };
+        check_evidence(connection, &evidence_core, owner).await?
+    } else {
+        check_evidence(connection, &core, owner).await?
+    };
     let (session_id, session_state) = check_session(connection, &core, &identity).await?;
     let (lease_state, acquired_at, heartbeat_at, expires_at) =
         check_lease(connection, &core, &identity, mode).await?;
-    check_exclusions(connection, &core).await?;
+    if workflow.is_none() {
+        check_exclusions(connection, &core).await?;
+    }
     Ok(Attempt {
         identity,
         fingerprint: core.fingerprint,
@@ -370,3 +402,9 @@ pub(crate) fn config_covers(
     }
     Ok(())
 }
+
+#[path = "workflow_containment.rs"]
+pub(crate) mod workflow;
+
+#[path = "workflow_containment_persisted.rs"]
+pub(crate) mod workflow_persisted;

@@ -1,5 +1,8 @@
 //! Validate current facts for an already authenticated historical containment.
-use super::{Attempt, Core, inputs::{self, Inputs}};
+use super::{
+    Attempt, Core,
+    inputs::{self, Inputs},
+};
 use crate::native_succession::state::{self, Owner};
 use sqlx::{Row, SqliteConnection};
 
@@ -19,14 +22,19 @@ async fn lease(connection: &mut SqliteConnection, expected: &Attempt) -> state::
     let fence: i64 = row.try_get("fence")?;
     let state: &str = row.try_get("state")?;
     let valid = if task == id.task_id {
-        resource == id.resource_key && owner == id.lease_owner && fence == id.lease_fence
+        resource == id.resource_key
+            && owner == id.lease_owner
+            && fence == id.lease_fence
             && state == "released"
             && row.try_get::<&str, _>("acquired_at")? == expected.lease_acquired_at
             && row.try_get::<&str, _>("heartbeat_at")? == expected.lease_heartbeat_at
             && row.try_get::<&str, _>("expires_at")? == expected.lease_expires_at
     } else {
-        resource == id.resource_key && !owner.is_empty() && owner != id.lease_owner
-            && fence > id.lease_fence && matches!(state, "active" | "recovery_needed" | "released")
+        resource == id.resource_key
+            && !owner.is_empty()
+            && owner != id.lease_owner
+            && fence > id.lease_fence
+            && matches!(state, "active" | "recovery_needed" | "released")
     };
     if !valid {
         return Err(state::refuse("post-ack-persisted"));
@@ -59,11 +67,16 @@ async fn retired(connection: &mut SqliteConnection, owner: &Owner) -> state::Res
 
 fn expected_shape(expected: &Inputs) -> state::Result<()> {
     let a = &expected.attempt;
-    if a.admission_state != "recovery_needed" || a.admission_revision < 2
+    if a.admission_state != "recovery_needed"
+        || a.admission_revision < 2
         || a.disposition_state != "outcome_unknown"
         || a.disposition_reason.as_deref() != Some("recovery_needed")
-        || a.lease_state != "released" || !expected.workspaces.is_empty()
-        || expected.continuation.as_ref().is_some_and(|c| c.state != "recovery_needed" || c.revision < 2)
+        || a.lease_state != "released"
+        || !expected.workspaces.is_empty()
+        || expected
+            .continuation
+            .as_ref()
+            .is_some_and(|c| c.state != "recovery_needed" || c.revision < 2)
     {
         return Err(state::refuse("post-ack-persisted"));
     }
@@ -77,6 +90,10 @@ pub(crate) async fn validate(
 ) -> state::Result<()> {
     expected_shape(expected)?;
     retired(connection, owner).await?;
+    if expected.workflow.is_some() {
+        super::workflow_persisted::validate(connection, owner, expected).await?;
+        return lease(connection, &expected.attempt).await;
+    }
     let core = super::check_core(connection, owner, &expected.attempt.identity.delivery_id).await?;
     let identity = super::check_evidence(connection, &core, owner).await?;
     super::check_session(connection, &core, &identity).await?;

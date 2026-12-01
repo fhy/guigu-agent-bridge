@@ -8,9 +8,12 @@ async fn sessions_clear(
         .fetch_all(&mut *c).await?;
     for (session, terminal) in sessions {
         let clear = if let Some(set) = contained.filter(|set| set.session(&session)) {
-            let pairs: Vec<(String, String)> = sqlx::query_as("SELECT delivery_id,task_id FROM delivery_dispositions WHERE session_id=? AND state!='terminal'")
-                .bind(&session).fetch_all(&mut *c).await?;
-            !pairs.is_empty() && pairs.iter().all(|(delivery, task)| set.delivery(delivery, task))
+            let pairs: Vec<(String, String)> = sqlx::query_as("SELECT p.delivery_id,p.task_id FROM delivery_dispositions p WHERE p.state!='terminal' AND (p.session_id=? OR EXISTS(SELECT 1 FROM session_owner_bindings b JOIN sessions s ON s.endpoint_id=b.endpoint_id WHERE s.session_id=? AND b.delivery_id=p.delivery_id AND b.task_id=p.task_id))")
+                .bind(&session).bind(&session).fetch_all(&mut *c).await?;
+            !pairs.is_empty()
+                && pairs
+                    .iter()
+                    .all(|(delivery, task)| set.delivery(delivery, task))
         } else {
             terminal
         };
@@ -56,9 +59,7 @@ async fn invocations_clear_impl(
     c: &mut SqliteConnection,
     contained: Option<&crate::native_succession::contained::Contained>,
 ) -> Result<(), sqlx::Error> {
-    for query in [
-        "SELECT count(*) FROM matrix_recovery_receipts WHERE state!='dispositioned'",
-    ] {
+    for query in ["SELECT count(*) FROM matrix_recovery_receipts WHERE state!='dispositioned'"] {
         if sqlx::query_scalar::<_, i64>(query)
             .fetch_one(&mut *c)
             .await?
@@ -68,11 +69,15 @@ async fn invocations_clear_impl(
         }
     }
     sessions_clear(c, contained).await?;
-    let pids: Vec<i64> =
-        sqlx::query_scalar("SELECT child_pid FROM session_owner_bindings WHERE state!='reaped'")
-            .fetch_all(c)
-            .await?;
-    for pid in pids {
+    let bindings = sqlx::query("SELECT * FROM session_owner_bindings WHERE state!='reaped'")
+        .fetch_all(&mut *c)
+        .await?;
+    for row in bindings {
+        let b = crate::storage::session_owner_binding::SessionOwnerBinding::from_row(&row)?;
+        if contained.is_some_and(|set| set.binding(&b)) {
+            continue;
+        }
+        let pid = b.child_pid;
         // PID reuse is a refusal, not evidence that this invocation was reaped.
         if pid <= 0 {
             return Err(state::refuse("bound-child-not-excluded"));

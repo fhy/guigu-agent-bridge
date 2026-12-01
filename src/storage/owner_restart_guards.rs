@@ -1,5 +1,5 @@
-use sqlx::SqliteConnection;
 use crate::native_succession::contained::Contained;
+use sqlx::SqliteConnection;
 
 pub(crate) async fn work_clear_contained(
     connection: &mut SqliteConnection,
@@ -52,18 +52,35 @@ async fn work_clear_impl(
         ),
     ] {
         let blocked = match predicate {
+            "work-queue" if contained.is_some() => {
+                let rows: Vec<(String,String,String,i64)>=sqlx::query_as("SELECT queue_id,task_id,delivery_id,revision FROM agent_work_queue WHERE state NOT IN ('completed','expired','superseded')").fetch_all(&mut *connection).await?;
+                rows.iter()
+                    .any(|(q, t, d, r)| !contained.unwrap().queue(q, t, d, *r))
+            }
             "output-sets" if contained.is_some() => {
-                !Box::pin(outputs_clear_contained(connection, contained.unwrap(), query)).await?
+                !Box::pin(outputs_clear_contained(
+                    connection,
+                    contained.unwrap(),
+                    query,
+                ))
+                .await?
             }
-            "continuations" | "admissions" | "tasks" => {
-                sqlx::query_scalar::<_, String>(query).fetch_all(&mut *connection).await?
-                    .iter().any(|task| !contained.is_some_and(|set| set.task(task)))
+            "continuations" | "admissions" | "tasks" => sqlx::query_scalar::<_, String>(query)
+                .fetch_all(&mut *connection)
+                .await?
+                .iter()
+                .any(|task| !contained.is_some_and(|set| set.task(task))),
+            "deliveries" => sqlx::query_as::<_, (String, String)>(query)
+                .fetch_all(&mut *connection)
+                .await?
+                .iter()
+                .any(|(delivery, task)| !contained.is_some_and(|set| set.delivery(delivery, task))),
+            _ => {
+                sqlx::query_scalar::<_, i64>(query)
+                    .fetch_one(&mut *connection)
+                    .await?
+                    != 0
             }
-            "deliveries" => {
-                sqlx::query_as::<_, (String, String)>(query).fetch_all(&mut *connection).await?
-                    .iter().any(|(delivery, task)| !contained.is_some_and(|set| set.delivery(delivery, task)))
-            }
-            _ => sqlx::query_scalar::<_, i64>(query).fetch_one(&mut *connection).await? != 0,
         };
         if blocked {
             tracing::warn!(
@@ -78,22 +95,53 @@ async fn work_clear_impl(
 }
 
 async fn outputs_clear_contained(
-    c: &mut SqliteConnection, contained: &Contained, query: &str,
+    c: &mut SqliteConnection,
+    contained: &Contained,
+    query: &str,
 ) -> Result<bool, sqlx::Error> {
-    use crate::storage::recovery_eligibility::{EffectDomain, EligibilityContext, RecoveryScope, writer};
+    use crate::storage::recovery_eligibility::{
+        EffectDomain, EligibilityContext, RecoveryScope, writer,
+    };
     let selected = query.replacen("SELECT count(*)", "SELECT o.set_id,o.task_id", 1);
-    let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(selected)).fetch_all(&mut *c).await?;
-    if rows.is_empty() { return Ok(true); }
+    let rows: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(selected))
+        .fetch_all(&mut *c)
+        .await?;
+    if rows.is_empty() {
+        return Ok(true);
+    }
     let (generation, revision, operation): (String, i64, String) = sqlx::query_as("SELECT generation,revision,compatibility_operation_id FROM runtime_eligibility_context WHERE singleton=1 AND state='ready' AND matrix_enabled=1")
         .fetch_one(&mut *c).await?;
-    let context = EligibilityContext::NonAdmin { generation, revision, matrix_enabled: true, matrix_operation: Some(operation) };
-    writer::validate_scope(c, Some(&RecoveryScope::new(context.clone(), EffectDomain::Local, None))).await?;
+    let context = EligibilityContext::NonAdmin {
+        generation,
+        revision,
+        matrix_enabled: true,
+        matrix_operation: Some(operation),
+    };
+    writer::validate_scope(
+        c,
+        Some(&RecoveryScope::new(
+            context.clone(),
+            EffectDomain::Local,
+            None,
+        )),
+    )
+    .await?;
     for (set, task) in rows {
-        let owner: Option<String> = sqlx::query_scalar("SELECT runtime_instance FROM task_admissions WHERE task_id=?")
-            .bind(&task).fetch_optional(&mut *c).await?;
-        let Some(inputs) = owner.as_deref().and_then(|owner| contained.owner(owner)) else { return Ok(false); };
-        if inputs.attempt.identity.task_id != task { return Ok(false); }
-        let output = Box::pin(crate::storage::output_spool::authenticated_native_output(c, &context, inputs, &set)).await?;
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT runtime_instance FROM task_admissions WHERE task_id=?")
+                .bind(&task)
+                .fetch_optional(&mut *c)
+                .await?;
+        let Some(inputs) = owner.as_deref().and_then(|owner| contained.owner(owner)) else {
+            return Ok(false);
+        };
+        if inputs.attempt.identity.task_id != task {
+            return Ok(false);
+        }
+        let output = Box::pin(crate::storage::output_spool::authenticated_native_output(
+            c, &context, inputs, &set,
+        ))
+        .await?;
         if output.state != "abandoned" || output.segments.iter().any(|s| s.state != "cleaned") {
             return Ok(false);
         }

@@ -35,15 +35,15 @@ mod lineage;
 pub(crate) mod output;
 pub(crate) mod post_ack;
 #[cfg(test)]
-mod post_ack_publish_tests;
+mod post_ack_authenticated_tests;
 #[cfg(test)]
 mod post_ack_classified_tests;
 #[cfg(test)]
-mod post_ack_authenticated_tests;
+mod post_ack_history_tests;
 #[cfg(test)]
 mod post_ack_persisted_tests;
 #[cfg(test)]
-mod post_ack_history_tests;
+mod post_ack_publish_tests;
 #[cfg(test)]
 mod post_ack_record_tests;
 #[cfg(test)]
@@ -58,6 +58,8 @@ mod rebuild;
 mod rebuild_tests;
 mod receipt_lineage;
 mod rows;
+mod workflow;
+pub(crate) use workflow::require_workspace_history;
 pub(crate) mod stop_metadata;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -123,9 +125,16 @@ pub(crate) async fn publish(
         .map_err(|_| state::refuse("retire-leases"))?;
     pre_accept::close(&mut tx, &scope, state, &now).await?;
     let actual = match &state.post_ack {
-        Some(expected) => Some(post_ack::publication::contain_and_readback(
-            &mut tx, &scope, &state.owner, expected, &now,
-        ).await?),
+        Some(expected) => Some(
+            post_ack::publication::contain_and_readback(
+                &mut tx,
+                &scope,
+                &state.owner,
+                expected,
+                &now,
+            )
+            .await?,
+        ),
         None => None,
     };
     let control = lineage::prepare(&mut tx, &scope, &lineage::control()).await?;
@@ -227,11 +236,10 @@ async fn confirmed_in_transaction(
 ) -> Result<bool, sqlx::Error> {
     let evidence:Option<(String,String,String,String)>=sqlx::query_as("SELECT r.state,e.state,e.barrier_state,e.child_snapshot FROM runtime_instances r JOIN runtime_owner_evidence e USING(instance_token) WHERE r.instance_token=? AND e.is_current=1 AND e.evidence_revision=? AND r.process_fingerprint=?")
         .bind(&state.owner.token).bind(state.owner.revision.checked_add(1).ok_or_else(refused)?).bind(&state.owner.fingerprint).fetch_optional(&mut *c).await?;
-    if evidence.as_ref().is_none_or(|(r, e, barrier, _)| {
-        r != "stopped"
-            || e != "observing"
-            || barrier != "open"
-    }) {
+    if evidence
+        .as_ref()
+        .is_none_or(|(r, e, barrier, _)| r != "stopped" || e != "observing" || barrier != "open")
+    {
         return Ok(false);
     }
     let checkpoint:Option<(String,Option<String>)>=sqlx::query_as("SELECT watermark,restart_hold_state FROM matrix_recovery_control WHERE control_id=1 AND cutover_operation_id=?").bind(&state.operation).fetch_optional(&mut *c).await?;

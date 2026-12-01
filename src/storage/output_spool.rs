@@ -1,6 +1,6 @@
+use crate::acp::output::NativeOutput;
 use sqlx::{Row, SqlitePool};
 use thiserror::Error;
-use crate::acp::output::NativeOutput;
 
 #[derive(Debug, Error)]
 pub(crate) enum OutputStoreError {
@@ -80,26 +80,45 @@ pub(crate) struct AssemblingOutput {
 
 impl OutputSpoolStore {
     pub(crate) async fn native_outputs(
-        &self, expected: &crate::native_succession::state::State,
+        &self,
+        expected: &crate::native_succession::state::State,
     ) -> Result<Vec<NativeOutput>, OutputStoreError> {
         use super::recovery_eligibility::{EffectDomain, EligibilityContext, bootstrap};
         let mut tx = self.transaction().await?;
-        if crate::native_succession::state::read(&mut tx).await?.as_ref() != Some(expected) {
+        if crate::native_succession::state::read(&mut tx)
+            .await?
+            .as_ref()
+            != Some(expected)
+        {
             return Err(OutputStoreError::Conflict);
         }
-        let inputs = expected.post_ack.as_ref().ok_or(OutputStoreError::Malformed)?;
+        let inputs = expected
+            .post_ack
+            .as_ref()
+            .ok_or(OutputStoreError::Malformed)?;
         let context = EligibilityContext::NonAdmin {
-            generation: expected.native_generation.clone(), revision: expected.revision,
-            matrix_enabled: true, matrix_operation: Some(expected.operation.clone()),
+            generation: expected.native_generation.clone(),
+            revision: expected.revision,
+            matrix_enabled: true,
+            matrix_operation: Some(expected.operation.clone()),
         };
         bootstrap::readback::inventory(&mut tx, &context).await?;
-        super::recovery_eligibility::require_lineage(&mut tx, &context, EffectDomain::Matrix,
-            &super::recovery_eligibility::writer::text_identity("delivery_dispositions", &inputs.attempt.identity.delivery_id)?).await?;
+        super::recovery_eligibility::require_lineage(
+            &mut tx,
+            &context,
+            EffectDomain::Matrix,
+            &super::recovery_eligibility::writer::text_identity(
+                "delivery_dispositions",
+                &inputs.attempt.identity.delivery_id,
+            )?,
+        )
+        .await?;
         let ids: Vec<String> = sqlx::query_scalar("SELECT set_id FROM acp_output_sets WHERE task_id=? AND state NOT IN ('delivered','cleaned') ORDER BY set_id")
             .bind(&inputs.attempt.identity.task_id).fetch_all(&mut *tx).await?;
         let mut result = Vec::new();
         for id in ids {
-            result.push(Box::pin(authenticated_native_output(&mut tx, &context, inputs, &id)).await?);
+            result
+                .push(Box::pin(authenticated_native_output(&mut tx, &context, inputs, &id)).await?);
         }
         tx.rollback().await?;
         Ok(result)
@@ -371,14 +390,18 @@ pub(crate) async fn authenticated_native_output(
     let expected_set = uuid::Uuid::new_v5(
         &uuid::Uuid::from_u128(0x64c52b8d_26ef_57a0_a0c1_6d460bb30dca),
         format!("{}\0{}\0{turn}", id.task_id, id.attempt).as_bytes(),
-    ).to_string();
+    )
+    .to_string();
     let terminal: i64 = sqlx::query_scalar("SELECT count(*) FROM task_events WHERE task_id=? AND status IN ('completed','failed','cancelled','timed_out')")
         .bind(&id.task_id).fetch_one(&mut *c).await?;
     let attempt = row.try_get::<i64, _>("attempt")?;
     let completed_turns = row.try_get::<i64, _>("completed_turns")?;
     let runtime_fence = row.try_get::<String, _>("runtime_fence")?;
     let row_generation = row.try_get::<String, _>("runtime_generation")?;
-    let continuation_generation = inputs.continuation.as_ref().map(|v| v.runtime_generation.as_str());
+    let continuation_generation = inputs
+        .continuation
+        .as_ref()
+        .map(|v| v.runtime_generation.as_str());
     let room_id = row.try_get::<String, _>("room_id")?;
     let reply_room = row.try_get::<Option<String>, _>("reply_room")?;
     let thread_root = row.try_get::<Option<String>, _>("thread_root")?;
@@ -392,25 +415,47 @@ pub(crate) async fn authenticated_native_output(
     let attempt_count = row.try_get::<i64, _>("attempt_count")?;
     let recovery_turn = matches!(state.as_str(), "prepared" | "abandoned")
         && inputs.attempt.disposition_state == "outcome_unknown"
-        && inputs.attempt.disposition_reason.as_deref() == Some("recovery_needed");
-    let turn_ok = completed_turns.checked_add(1) == Some(turn)
-        || (recovery_turn && completed_turns == turn);
-    let reason = if !id.validate() { Some("identity") }
-        else if expected_set != set_id { Some("set") }
-        else if terminal != 0 { Some("terminal") }
-        else if !matches!(state.as_str(), "prepared" | "abandoned") { Some("state") }
-        else if attempt != id.attempt { Some("attempt") }
-        else if !turn_ok { Some("turn") }
-        else if continuation_generation.is_some_and(|generation| runtime_fence != generation) { Some("continuation-generation") }
-        else if runtime_fence != row_generation { Some("row-generation") }
-        else if Some(room_id) != reply_room { Some("room") }
-        else if thread_root != reply_thread_root { Some("thread") }
-        else if reply_event_id != admission_event { Some("event") }
-        else if render_version != admission_render { Some("render") }
-        else if cursor != -1 { Some("cursor") }
-        else if claim_owner.is_some() { Some("claim") }
-        else if attempt_count != 0 { Some("attempt-count") }
-        else { None };
+        && (inputs.attempt.disposition_reason.as_deref() == Some("recovery_needed")
+            || (inputs.attempt.disposition_reason.as_deref() == Some("binding_commit_unknown")
+                && inputs.workflow.as_ref().is_some_and(|w| {
+                    w.validate_image(crate::native_succession::post_ack::ReadMode::Initial)
+                        .is_ok()
+                })));
+    let turn_ok =
+        completed_turns.checked_add(1) == Some(turn) || (recovery_turn && completed_turns == turn);
+    let reason = if !id.validate() {
+        Some("identity")
+    } else if expected_set != set_id {
+        Some("set")
+    } else if terminal != 0 {
+        Some("terminal")
+    } else if !matches!(state.as_str(), "prepared" | "abandoned") {
+        Some("state")
+    } else if attempt != id.attempt {
+        Some("attempt")
+    } else if !turn_ok {
+        Some("turn")
+    } else if continuation_generation.is_some_and(|generation| runtime_fence != generation) {
+        Some("continuation-generation")
+    } else if runtime_fence != row_generation {
+        Some("row-generation")
+    } else if Some(room_id) != reply_room {
+        Some("room")
+    } else if thread_root != reply_thread_root {
+        Some("thread")
+    } else if reply_event_id != admission_event {
+        Some("event")
+    } else if render_version != admission_render {
+        Some("render")
+    } else if cursor != -1 {
+        Some("cursor")
+    } else if claim_owner.is_some() {
+        Some("claim")
+    } else if attempt_count != 0 {
+        Some("attempt-count")
+    } else {
+        None
+    };
     if let Some(reason) = reason {
         tracing::warn!(phase = "native-output-association", reason, set_id, turn, attempt,
             completed_turns, runtime_fence = %runtime_fence, row_generation = %row_generation,
@@ -419,47 +464,117 @@ pub(crate) async fn authenticated_native_output(
     }
     let total_bytes = row.try_get("total_bytes")?;
     let total_hash: String = row.try_get("total_hash")?;
-    if state == "abandoned" && !total_hash.is_empty() { return Err(refuse("output-abandonment")); }
-    let (segments, deliveries) = Box::pin(native_output_parts(c, context, inputs, set_id, &state, total_bytes)).await?;
-    let count = if state == "abandoned" { segments.len() } else { deliveries.len() };
-    if row.try_get::<i64, _>("segment_count")? != count as i64 { return Err(refuse("output-count")); }
-    Ok(NativeOutput { set_id: set_id.into(), state, total_bytes, total_hash, segments, deliveries })
+    if state == "abandoned" && !total_hash.is_empty() {
+        return Err(refuse("output-abandonment"));
+    }
+    let (segments, deliveries) = Box::pin(native_output_parts(
+        c,
+        context,
+        inputs,
+        set_id,
+        &state,
+        total_bytes,
+    ))
+    .await?;
+    let count = if state == "abandoned" {
+        segments.len()
+    } else {
+        deliveries.len()
+    };
+    if row.try_get::<i64, _>("segment_count")? != count as i64 {
+        return Err(refuse("output-count"));
+    }
+    Ok(NativeOutput {
+        set_id: set_id.into(),
+        state,
+        total_bytes,
+        total_hash,
+        segments,
+        deliveries,
+    })
 }
 
 async fn native_output_parts(
-    c: &mut sqlx::SqliteConnection, context: &super::recovery_eligibility::EligibilityContext,
+    c: &mut sqlx::SqliteConnection,
+    context: &super::recovery_eligibility::EligibilityContext,
     inputs: &crate::native_succession::post_ack::inputs::Inputs,
-    set_id: &str, state: &str, total: i64,
+    set_id: &str,
+    state: &str,
+    total: i64,
 ) -> Result<(Vec<OutputSegment>, Vec<DeliveryPart>), sqlx::Error> {
     use super::recovery_eligibility::{EffectDomain, require_lineage};
     use crate::native_succession::state::refuse;
-    require_lineage(c, context, EffectDomain::Matrix, &super::output_recovery::identity("acp_output_sets", set_id, None)?).await?;
-    let rows = sqlx::query("SELECT * FROM acp_output_segments WHERE set_id=? ORDER BY segment_index")
-        .bind(set_id).fetch_all(&mut *c).await?;
+    require_lineage(
+        c,
+        context,
+        EffectDomain::Matrix,
+        &super::output_recovery::identity("acp_output_sets", set_id, None)?,
+    )
+    .await?;
+    let rows =
+        sqlx::query("SELECT * FROM acp_output_segments WHERE set_id=? ORDER BY segment_index")
+            .bind(set_id)
+            .fetch_all(&mut *c)
+            .await?;
     let mut segments = Vec::new();
     let mut end = 0;
     for (index, row) in rows.into_iter().enumerate() {
-        require_lineage(c, context, EffectDomain::Matrix, &super::output_recovery::identity("acp_output_segments", set_id, Some(index as i64))?).await?;
+        require_lineage(
+            c,
+            context,
+            EffectDomain::Matrix,
+            &super::output_recovery::identity("acp_output_segments", set_id, Some(index as i64))?,
+        )
+        .await?;
         let segment = decode_segment(row).map_err(|_| refuse("output-segment"))?;
-        if segment.index != index as i64 || segment.byte_start != end || segment.byte_end <= end
+        if segment.index != index as i64
+            || segment.byte_start != end
+            || segment.byte_end <= end
             || segment.relative_name != format!("segment-{index}.bin")
             || segment.reservation_owner != inputs.attempt.identity.runtime_instance
             || !(segment.state == "landed" || state == "abandoned" && segment.state == "cleaned")
-        { return Err(refuse("output-segment")); }
+        {
+            return Err(refuse("output-segment"));
+        }
         end = segment.byte_end;
         segments.push(segment);
     }
-    if end != total || segments.is_empty() || segments.iter().any(|s| s.state != segments[0].state) {
+    if end != total || segments.is_empty() || segments.iter().any(|s| s.state != segments[0].state)
+    {
         return Err(refuse("output-segment-coverage"));
     }
-    let rows = sqlx::query("SELECT * FROM acp_output_delivery_segments WHERE set_id=? ORDER BY delivery_index")
-        .bind(set_id).fetch_all(&mut *c).await?;
+    let rows = sqlx::query(
+        "SELECT * FROM acp_output_delivery_segments WHERE set_id=? ORDER BY delivery_index",
+    )
+    .bind(set_id)
+    .fetch_all(&mut *c)
+    .await?;
     let mut deliveries = Vec::new();
     end = 0;
     for (index, row) in rows.into_iter().enumerate() {
-        require_lineage(c, context, EffectDomain::Matrix, &super::output_recovery::identity("acp_output_delivery_segments", set_id, Some(index as i64))?).await?;
-        let part = DeliveryPart { index: row.try_get("delivery_index")?, spool_index: row.try_get("spool_index")?, byte_start: row.try_get("byte_start")?, byte_end: row.try_get("byte_end")?, content_hash: row.try_get("content_hash")?, stable_txn_id: row.try_get("stable_txn_id")? };
-        let segment = usize::try_from(part.spool_index).ok().and_then(|i| segments.get(i)).ok_or_else(|| refuse("output-delivery"))?;
+        require_lineage(
+            c,
+            context,
+            EffectDomain::Matrix,
+            &super::output_recovery::identity(
+                "acp_output_delivery_segments",
+                set_id,
+                Some(index as i64),
+            )?,
+        )
+        .await?;
+        let part = DeliveryPart {
+            index: row.try_get("delivery_index")?,
+            spool_index: row.try_get("spool_index")?,
+            byte_start: row.try_get("byte_start")?,
+            byte_end: row.try_get("byte_end")?,
+            content_hash: row.try_get("content_hash")?,
+            stable_txn_id: row.try_get("stable_txn_id")?,
+        };
+        let segment = usize::try_from(part.spool_index)
+            .ok()
+            .and_then(|i| segments.get(i))
+            .ok_or_else(|| refuse("output-delivery"))?;
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(b"guigu-acp-output-v1\0");
@@ -467,14 +582,21 @@ async fn native_output_parts(
         hash.update(part.index.to_be_bytes());
         hash.update(part.content_hash.as_bytes());
         let txn = format!("t051-{:x}", hash.finalize());
-        if part.index != index as i64 || part.byte_start != end || part.byte_end <= end
-            || part.byte_start < segment.byte_start || part.byte_end > segment.byte_end
+        if part.index != index as i64
+            || part.byte_start != end
+            || part.byte_end <= end
+            || part.byte_start < segment.byte_start
+            || part.byte_end > segment.byte_end
             || part.stable_txn_id != txn
-        { return Err(refuse("output-delivery")); }
+        {
+            return Err(refuse("output-delivery"));
+        }
         end = part.byte_end;
         deliveries.push(part);
     }
-    if end != total { return Err(refuse("output-delivery-coverage")); }
+    if end != total {
+        return Err(refuse("output-delivery-coverage"));
+    }
     Ok((segments, deliveries))
 }
 

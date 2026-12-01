@@ -148,6 +148,7 @@ async fn settled_effects(
             .await?;
         }
     }
+    writer::succession::require_workspace_history(c, scope).await?;
     let deleted=sqlx::query("SELECT canonical_pk,runtime_owner,owner_fence FROM offline_recovery_workspace_deletions WHERE task_id=?").bind(&b.task_id).fetch_all(&mut *c).await?;
     for claim in deleted {
         if claim.try_get::<String, _>("runtime_owner")?
@@ -162,15 +163,6 @@ async fn settled_effects(
         {
             return Err(conflict());
         }
-        writer::require(
-            c,
-            scope,
-            &RowIdentity {
-                table: "workspace_claims".into(),
-                key: claim.try_get("canonical_pk")?,
-            },
-        )
-        .await?;
     }
     Ok(())
 }
@@ -188,9 +180,12 @@ pub(crate) async fn session_siblings(
     let digest = SessionOwnerBinding::digest(session);
     let rows=sqlx::query("SELECT * FROM session_owner_bindings WHERE endpoint_id=? AND session_id_digest=? AND NOT(task_id=? AND delivery_id=?) ORDER BY binding_id")
         .bind(endpoint).bind(&digest).bind(current_task).bind(current_delivery).fetch_all(&mut *c).await?;
+    let contained = contained(c, scope).await?;
     for row in rows {
         let b = SessionOwnerBinding::from_row(&row)?;
-        settled_binding_history(c, &b, scope).await?;
+        if !contained.as_ref().is_some_and(|set| set.binding(&b)) {
+            settled_binding_history(c, &b, scope).await?;
+        }
         let (resource, owner, fence) = lease.ok_or_else(conflict)?;
         let matches: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM execution_leases WHERE resource_key=? AND task_id=? AND owner_token=? AND fence=? AND state='active')")
             .bind(resource).bind(current_task).bind(owner).bind(fence).fetch_one(&mut *c).await?;
@@ -199,10 +194,13 @@ pub(crate) async fn session_siblings(
         }
     }
     // Cover session-associated/pre-binding work too; the current attempt alone is excluded.
-    let pending: i64=sqlx::query_scalar("SELECT count(*) FROM deliveries d JOIN tasks t ON t.task_id=d.task_id LEFT JOIN delivery_dispositions p ON p.delivery_id=d.delivery_id LEFT JOIN task_continuations c ON c.delivery_id=d.delivery_id LEFT JOIN agent_work_queue q ON q.delivery_id=d.delivery_id WHERE d.target_endpoint_id=? AND NOT(d.task_id=? AND d.delivery_id=?) AND (p.session_id=? OR (c.resource_key=? AND c.resource_key!='')) AND (COALESCE(p.state,'prepared')!='terminal' OR c.state IN ('in_flight','recovery_needed') OR q.state IN ('claimed','running','recovery_needed'))")
+    let pending: Vec<(String,String)>=sqlx::query_as("SELECT d.delivery_id,d.task_id FROM deliveries d JOIN tasks t ON t.task_id=d.task_id LEFT JOIN delivery_dispositions p ON p.delivery_id=d.delivery_id LEFT JOIN task_continuations c ON c.delivery_id=d.delivery_id LEFT JOIN agent_work_queue q ON q.delivery_id=d.delivery_id WHERE d.target_endpoint_id=? AND NOT(d.task_id=? AND d.delivery_id=?) AND (p.session_id=? OR (c.resource_key=? AND c.resource_key!='')) AND (COALESCE(p.state,'prepared')!='terminal' OR c.state IN ('in_flight','recovery_needed') OR q.state IN ('claimed','running','recovery_needed'))")
         .bind(endpoint).bind(current_task).bind(current_delivery).bind(session)
-        .bind(lease.map(|v|v.0).unwrap_or("")).fetch_one(&mut *c).await?;
-    if pending != 0 {
+        .bind(lease.map(|v|v.0).unwrap_or("")).fetch_all(&mut *c).await?;
+    if pending
+        .iter()
+        .any(|(d, t)| !contained.as_ref().is_some_and(|set| set.delivery(d, t)))
+    {
         return Err(conflict());
     }
     Ok(())
@@ -219,9 +217,12 @@ pub(crate) async fn released_slot(
     .bind(resource)
     .fetch_all(&mut *c)
     .await?;
+    let contained = contained(c, scope).await?;
     for row in rows {
         let b = SessionOwnerBinding::from_row(&row)?;
-        settled_binding_history(c, &b, scope).await?;
+        if !contained.as_ref().is_some_and(|set| set.binding(&b)) {
+            settled_binding_history(c, &b, scope).await?;
+        }
         let slot: Option<(String,String,i64)>=sqlx::query_as("SELECT task_id,owner_token,fence FROM execution_leases WHERE resource_key=? AND state='released'").bind(resource).fetch_optional(&mut *c).await?;
         let Some((task, owner, fence)) = slot else {
             return Err(conflict());
@@ -229,8 +230,12 @@ pub(crate) async fn released_slot(
         if fence < b.owner_fence || (fence == b.owner_fence && task != b.task_id) {
             return Err(conflict());
         }
-        let exact: i64=sqlx::query_scalar("SELECT count(*) FROM agent_work_queue WHERE task_id=? AND runtime_owner=? AND owner_fence=? AND state='completed'").bind(task).bind(owner).bind(fence).fetch_one(&mut *c).await?;
-        if exact != 1 {
+        let exact: i64=sqlx::query_scalar("SELECT count(*) FROM agent_work_queue WHERE task_id=? AND runtime_owner=? AND owner_fence=? AND state='completed'").bind(&task).bind(&owner).bind(fence).fetch_one(&mut *c).await?;
+        if exact != 1
+            && !contained
+                .as_ref()
+                .is_some_and(|set| set.released(&task, &owner, resource, fence))
+        {
             return Err(conflict());
         }
     }
@@ -240,3 +245,10 @@ pub(crate) async fn released_slot(
 #[cfg(test)]
 #[path = "session_binding_history_tests.rs"]
 mod tests;
+
+async fn contained(
+    c: &mut SqliteConnection,
+    scope: Option<&RecoveryScope>,
+) -> Result<Option<crate::native_succession::contained::Contained>, sqlx::Error> {
+    writer::contained_for_scope(c, scope).await
+}

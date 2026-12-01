@@ -11,6 +11,8 @@ pub(crate) struct Inputs {
     pub attempt: super::Attempt,
     pub continuation: Option<Continuation>,
     pub workspaces: Vec<Workspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<super::workflow::Association>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +63,9 @@ async fn read_inputs_impl(
     };
     let continuation = read_continuation(connection, &attempt).await?;
     let workspaces = read_workspaces(connection, &attempt).await?;
+    let workflow = super::workflow::read(connection, owner, delivery_id, mode).await?;
     Ok(Inputs {
+        workflow,
         attempt,
         continuation,
         workspaces,
@@ -96,8 +100,8 @@ async fn read_candidate_impl(
          JOIN task_admissions ta ON ta.task_id = d.task_id
          WHERE ta.runtime_instance = ?
            AND ta.state IN ('dispatching', 'running', 'recovery_needed')
-           AND d.acknowledged_at IS NOT NULL
-           AND d.acknowledged_at != ''
+           AND ((d.acknowledged_at IS NOT NULL AND d.acknowledged_at != '')
+             OR EXISTS(SELECT 1 FROM session_owner_bindings b WHERE b.delivery_id=d.delivery_id AND b.task_id=d.task_id AND b.attempt=d.attempt AND b.state='unknown'))
            AND dd.state IN ('acknowledged', 'outcome_unknown')
            AND a.transport = 'acp'
            AND d.target_endpoint_id = t.to_agent",
@@ -199,25 +203,26 @@ pub(super) async fn read_workspaces(
         {
             return Err(state::refuse("post-ack-workspace"));
         }
-        let owner_row: String = sqlx::query_scalar(
-            "SELECT runtime_owner FROM workspace_claims WHERE claim_id = ?",
-        )
-        .bind(&claim_id)
-        .fetch_one(&mut *connection)
-        .await?;
-        let fence: i64 = sqlx::query_scalar(
-            "SELECT owner_fence FROM workspace_claims WHERE claim_id = ?",
-        )
-        .bind(&claim_id)
-        .fetch_one(&mut *connection)
-        .await?;
+        let owner_row: String =
+            sqlx::query_scalar("SELECT runtime_owner FROM workspace_claims WHERE claim_id = ?")
+                .bind(&claim_id)
+                .fetch_one(&mut *connection)
+                .await?;
+        let fence: i64 =
+            sqlx::query_scalar("SELECT owner_fence FROM workspace_claims WHERE claim_id = ?")
+                .bind(&claim_id)
+                .fetch_one(&mut *connection)
+                .await?;
         if owner_row != attempt.identity.lease_owner || fence != attempt.identity.lease_fence {
             return Err(state::refuse("post-ack-workspace"));
         }
-        let identity =
-            crate::storage::recovery_eligibility::writer::text_identity("workspace_claims", &claim_id)?;
+        let identity = crate::storage::recovery_eligibility::writer::text_identity(
+            "workspace_claims",
+            &claim_id,
+        )?;
         let snapshot =
-            crate::storage::recovery_eligibility::inventory::snapshot(connection, &identity).await?;
+            crate::storage::recovery_eligibility::inventory::snapshot(connection, &identity)
+                .await?;
         workspaces.push(Workspace {
             claim_id,
             canonical_path,

@@ -151,7 +151,11 @@ pub(crate) fn succeeded(
     }
     if record.source.post_ack.is_some()
         && (record.exclusion.kind != "current-scoped-exclusion-v2"
-            || !record.exclusion.boot.as_ref().is_some_and(|b| b.valid_for(&record.source.owner)))
+            || !record
+                .exclusion
+                .boot
+                .as_ref()
+                .is_some_and(|b| b.valid_for(&record.source.owner)))
     {
         return Err(refuse("history-succession-identity"));
     }
@@ -218,23 +222,69 @@ async fn effects_clear(
     contained: Option<&super::contained::Contained>,
 ) -> Result<()> {
     for (projection, query) in [
-        ("count", "SELECT count(*) FROM matrix_component_leases WHERE owner_token=? AND state!='expired'"),
-        ("task", "SELECT task_id FROM task_admissions WHERE runtime_instance=? AND state!='terminal'"),
-        ("count", "SELECT count(*) FROM execution_leases WHERE state!='released' AND (owner_token=?1 OR task_id IN (SELECT task_id FROM task_admissions WHERE runtime_instance=?1))"),
-        ("count", "SELECT count(*) FROM matrix_recovery_batches WHERE owner_token=? AND state!='terminal'"),
-        ("count", "SELECT count(*) FROM session_owner_bindings WHERE runtime_instance=? AND state NOT IN ('reaped','released')"),
-        ("delivery", "SELECT d.delivery_id,d.task_id FROM deliveries d JOIN task_admissions a USING(task_id) LEFT JOIN delivery_dispositions p USING(delivery_id) WHERE a.runtime_instance=? AND (d.acknowledged_at IS NULL OR p.state IS NULL OR p.state!='terminal')"),
-        ("count", "SELECT count(*) FROM transport_receipts r JOIN task_admissions a USING(task_id) WHERE a.runtime_instance=? AND r.state='reserved'"),
+        (
+            "count",
+            "SELECT count(*) FROM matrix_component_leases WHERE owner_token=? AND state!='expired'",
+        ),
+        (
+            "task",
+            "SELECT task_id FROM task_admissions WHERE runtime_instance=? AND state!='terminal'",
+        ),
+        (
+            "count",
+            "SELECT count(*) FROM execution_leases WHERE state!='released' AND (owner_token=?1 OR task_id IN (SELECT task_id FROM task_admissions WHERE runtime_instance=?1))",
+        ),
+        (
+            "count",
+            "SELECT count(*) FROM matrix_recovery_batches WHERE owner_token=? AND state!='terminal'",
+        ),
+        (
+            "binding",
+            "SELECT * FROM session_owner_bindings WHERE runtime_instance=? AND state!='reaped'",
+        ),
+        (
+            "delivery",
+            "SELECT d.delivery_id,d.task_id FROM deliveries d JOIN task_admissions a USING(task_id) LEFT JOIN delivery_dispositions p USING(delivery_id) WHERE a.runtime_instance=? AND (d.acknowledged_at IS NULL OR p.state IS NULL OR p.state!='terminal')",
+        ),
+        (
+            "count",
+            "SELECT count(*) FROM transport_receipts r JOIN task_admissions a USING(task_id) WHERE a.runtime_instance=? AND r.state='reserved'",
+        ),
     ] {
         let blocked = match projection {
-            "task" => sqlx::query_scalar::<_, String>(query).bind(token)
-                .fetch_all(&mut *c).await?.iter()
+            "binding" => {
+                let rows = sqlx::query(query).bind(token).fetch_all(&mut *c).await?;
+                for row in rows {
+                    let binding =
+                        crate::storage::session_owner_binding::SessionOwnerBinding::from_row(&row)?;
+                    if !contained.is_some_and(|set| set.binding(&binding)) {
+                        crate::storage::session_binding_history::settled_binding_history(
+                            c, &binding, None,
+                        )
+                        .await?;
+                    }
+                }
+                false
+            }
+            "task" => sqlx::query_scalar::<_, String>(query)
+                .bind(token)
+                .fetch_all(&mut *c)
+                .await?
+                .iter()
                 .any(|task| !contained.is_some_and(|set| set.task(task))),
-            "delivery" => sqlx::query_as::<_, (String, String)>(query).bind(token)
-                .fetch_all(&mut *c).await?.iter()
+            "delivery" => sqlx::query_as::<_, (String, String)>(query)
+                .bind(token)
+                .fetch_all(&mut *c)
+                .await?
+                .iter()
                 .any(|(delivery, task)| !contained.is_some_and(|set| set.delivery(delivery, task))),
-            _ => sqlx::query_scalar::<_, i64>(query).bind(token)
-                .fetch_one(&mut *c).await? != 0,
+            _ => {
+                sqlx::query_scalar::<_, i64>(query)
+                    .bind(token)
+                    .fetch_one(&mut *c)
+                    .await?
+                    != 0
+            }
         };
         if blocked {
             return Err(refuse("history-unresolved-effect"));
