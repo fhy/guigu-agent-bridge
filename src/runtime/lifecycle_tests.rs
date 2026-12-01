@@ -14,7 +14,7 @@ use crate::storage::{
     recovery_eligibility::{EffectDomain, RecoveryScope, bootstrap_nonadmin, writer},
 };
 
-async fn insert_task(
+pub(crate) async fn insert_task(
     pool: &SqlitePool,
     scope: &RecoveryScope,
     endpoint: crate::models::EndpointId,

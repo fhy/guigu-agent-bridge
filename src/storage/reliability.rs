@@ -984,6 +984,11 @@ impl ReliabilityStore {
                  dl.acknowledged_at, dl.target_endpoint_id \
                  FROM delivery_dispositions d \
                  JOIN deliveries dl ON dl.delivery_id = d.delivery_id \
+                    AND dl.task_id = d.task_id AND dl.attempt = d.attempt \
+                 JOIN tasks t ON t.task_id = d.task_id \
+                 JOIN sessions s ON s.session_id = d.session_id \
+                    AND s.endpoint_id = dl.target_endpoint_id \
+                    AND s.conversation_id = t.conversation_id \
                  WHERE d.delivery_id=?",
             )
             .bind(delivery_id)
@@ -994,7 +999,7 @@ impl ReliabilityStore {
                 || committed.0.as_deref() != Some(session_id)
                 || committed.2 != identity.task_id
                 || committed.3 != identity.attempt
-                || committed.4.is_none()
+                || committed.4.as_deref().is_none_or(str::is_empty)
                 || committed.5 != identity.endpoint_id
             {
                 stage("confirm-existing", "commit-result-unknown", Some("malformed"));
@@ -1097,9 +1102,8 @@ impl ReliabilityStore {
             return Err(ReliabilityError::Malformed);
         }
         // Apply the ACK, session and child_fingerprint atomically with lineage.
-        let identity_row = writer::text_identity("deliveries", delivery_id).map_err(|error| {
+        let identity_row = writer::text_identity("deliveries", delivery_id).inspect_err(|_| {
             stage("apply-ack", "commit-result-unknown", Some("malformed"));
-            error
         })?;
         let mutation =
             writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &identity_row).await.map_err(|error| {
@@ -1116,9 +1120,8 @@ impl ReliabilityStore {
             stage("apply-ack", "commit-result-unknown", Some("sql"));
             ReliabilityError::Sql(error)
         })?;
-        let identity_row = writer::text_identity("delivery_dispositions", delivery_id).map_err(|error| {
+        let identity_row = writer::text_identity("delivery_dispositions", delivery_id).inspect_err(|_| {
             stage("apply-ack", "commit-result-unknown", Some("malformed"));
-            error
         })?;
         let mutation =
             writer::prepare_mutation(&mut tx, self.recovery.as_ref(), &identity_row).await.map_err(|error| {

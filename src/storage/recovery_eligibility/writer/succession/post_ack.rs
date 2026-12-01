@@ -92,10 +92,10 @@ fn verify_contained_shape(inputs: &Inputs, owner: &Owner) -> Result<(), sqlx::Er
     if attempt.lease_state != "released" {
         return Err(refused());
     }
-    if let Some(cont) = &inputs.continuation {
-        if cont.state != "recovery_needed" || cont.revision < 2 {
-            return Err(refused());
-        }
+    if let Some(cont) = &inputs.continuation
+        && (cont.state != "recovery_needed" || cont.revision < 2)
+    {
+        return Err(refused());
     }
     if !inputs.workspaces.is_empty() {
         return Err(refused());

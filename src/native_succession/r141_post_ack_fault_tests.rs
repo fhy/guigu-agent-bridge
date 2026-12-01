@@ -15,6 +15,9 @@ use tracing::instrument::WithSubscriber;
 #[path = "r141_application_acceptance.rs"]
 mod acceptance;
 
+#[path = "r141_ack_closeout_tests.rs"]
+mod ack_closeout;
+
 /// Child: runs only when launched by the parent transient unit (R141_FAULT_ROOT set).
 /// Starts the first-generation AppRuntime on the shared root/config, installs the
 /// finalization fault, writes a ready marker with its PID, follows the
@@ -315,7 +318,7 @@ async fn r141_post_ack_sql_fault_restart_new_task_completes_no_replay() {
 /// post-ACK continuation INSERT instead of the admission finalization.
 #[tokio::test]
 async fn r141_g4_continuation_sql_fault_restart_new_task() {
-    run_fault_restart("continuation", 0).await;
+    Box::pin(run_fault_restart("continuation", 0)).await;
 }
 
 #[tokio::test]

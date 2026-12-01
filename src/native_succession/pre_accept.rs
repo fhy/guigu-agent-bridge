@@ -41,6 +41,7 @@ impl Delivery {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn read(c: &mut SqliteConnection, owner: &str) -> Result<Option<Delivery>> {
     read_excluding(c, owner, None).await
 }
