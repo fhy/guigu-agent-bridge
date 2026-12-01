@@ -1,6 +1,13 @@
 use super::*;
 impl G17Workflow {
     pub(super) async fn configured(scoped: bool) -> Self {
+        Self::with_worker_start(scoped, None).await
+    }
+
+    pub(super) async fn with_worker_start(
+        scoped: bool,
+        start: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let (registry, reload) = configured_principals(&root);
         let pool = connect(root.path().join("state.db")).await.unwrap();
@@ -51,13 +58,16 @@ impl G17Workflow {
             &pool,
             &recovery,
             &leased,
+            start,
         );
+        let reply_registry = Arc::new(crate::app::ReplyRegistry::default());
         let (input, ingress, dispositions) = start_ingress(
             repository,
             registry.clone(),
             bus.clone(),
             reload.clone(),
             reliability,
+            reply_registry.clone(),
         );
         Self {
             root,
@@ -73,6 +83,7 @@ impl G17Workflow {
             reload,
             registry,
             replies_sent,
+            reply_registry,
             outbox,
             output,
         }
@@ -245,6 +256,7 @@ fn start_worker(
     pool: &sqlx::SqlitePool,
     recovery: &Option<crate::storage::recovery_eligibility::RecoveryScope>,
     leased: &Arc<LeasedAcpDispatcher>,
+    start: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> WorkerParts {
     let (sink, events) = crate::bus::MpscEventSink::new(32);
     let sink: Arc<dyn crate::bus::EventSink> = Arc::new(sink);
@@ -269,7 +281,12 @@ fn start_worker(
         recovery.clone(),
     )))
     .build();
-    let worker = tokio::spawn(worker.run());
+    let worker = tokio::spawn(async move {
+        if let Some(start) = start {
+            let _ = start.await;
+        }
+        worker.run().await
+    });
     (bus, events, worker)
 }
 
@@ -284,6 +301,7 @@ fn start_ingress(
     bus: Arc<crate::app::PersistingBus>,
     reload: Arc<crate::app::ReloadController>,
     reliability: ReliabilityStore,
+    replies: Arc<crate::app::ReplyRegistry>,
 ) -> IngressParts {
     let (input, rx) = tokio::sync::mpsc::channel(4);
     let (disposition_tx, dispositions) = tokio::sync::mpsc::channel(16);
@@ -296,7 +314,7 @@ fn start_ingress(
         reload.clone(),
         crate::bus::Cancellation::new(),
         Arc::new(crate::matrix::CommandLedger::new(8)),
-        Arc::new(crate::app::ReplyRegistry::default()),
+        replies,
         8,
     )
     .with_queue_control_store(Arc::new(reliability))

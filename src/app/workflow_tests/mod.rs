@@ -1,5 +1,6 @@
 use super::*;
 mod controls;
+mod duplicate;
 mod isolation;
 mod principal;
 mod settled_reap;
@@ -21,6 +22,7 @@ struct G17Workflow {
     reload: Arc<crate::app::ReloadController>,
     registry: Arc<EndpointRegistry>,
     replies_sent: Arc<G17Replies>,
+    reply_registry: Arc<crate::app::ReplyRegistry>,
     outbox: crate::app::OutboxDrain,
     output: crate::app::output_drain::OutputSetDrain,
 }
@@ -82,6 +84,9 @@ impl G17Workflow {
         task
     }
     async fn submit_task(&self, label: &str, task: TaskId) {
+        self.input.send(Self::event(label, task)).await.unwrap();
+    }
+    fn event(label: &str, task: TaskId) -> crate::matrix::InboundMatrixEvent {
         let envelope = crate::models::WorkflowEnvelope {
             schema: "workflow.v1".into(),
             kind: crate::models::WorkflowKind::Dispatch,
@@ -95,16 +100,13 @@ impl G17Workflow {
             body: format!("work {label}"),
             mention: None,
         };
-        self.input
-            .send(crate::matrix::InboundMatrixEvent {
-                event_id: format!("${label}"),
-                room_id: "!workflow:example.org".into(),
-                thread_root: Some("$root".into()),
-                sender: "@coordinator:example.org".into(),
-                body: serde_json::to_string(&envelope).unwrap(),
-            })
-            .await
-            .unwrap();
+        crate::matrix::InboundMatrixEvent {
+            event_id: format!("${label}"),
+            room_id: "!workflow:example.org".into(),
+            thread_root: Some("$root".into()),
+            sender: "@coordinator:example.org".into(),
+            body: serde_json::to_string(&envelope).unwrap(),
+        }
     }
     async fn terminal(&mut self, task: TaskId) -> TaskEvent {
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -130,6 +132,10 @@ impl G17Workflow {
         use sqlx::Row;
         let mut result = Vec::new();
         for table in [
+            "conversations",
+            "workflow_envelopes",
+            "agent_queue_counters",
+            "transport_receipts",
             "tasks",
             "deliveries",
             "delivery_dispositions",

@@ -111,6 +111,14 @@ pub async fn route_workflow(
         },
     )
     .await
+    .map(|outcome| match outcome {
+        WorkflowRouteOutcome::Inserted(task) | WorkflowRouteOutcome::Replay(task) => task,
+    })
+}
+
+pub(crate) enum WorkflowRouteOutcome {
+    Inserted(AgentTask),
+    Replay(AgentTask),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -122,7 +130,7 @@ pub(crate) async fn route_workflow_with_context(
     bus: &dyn Bus,
     ingress: AuthenticatedWorkflowIngress,
     context: AdmissionContext,
-) -> Result<AgentTask, RouteError> {
+) -> Result<WorkflowRouteOutcome, RouteError> {
     if envelope.schema != crate::models::workflow::WORKFLOW_SCHEMA
         || envelope.from == envelope.to
         || !matches!(
@@ -205,8 +213,10 @@ pub(crate) async fn route_workflow_with_context(
         bus.enqueue_admitted_workflow(work)
             .await
             .map_err(|_| RouteError::Bus)?;
+        Ok(WorkflowRouteOutcome::Inserted(task))
+    } else {
+        Ok(WorkflowRouteOutcome::Replay(task))
     }
-    Ok(task)
 }
 
 pub async fn route_event(

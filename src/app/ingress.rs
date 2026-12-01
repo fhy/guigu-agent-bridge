@@ -28,6 +28,11 @@ pub struct ReplyRegistry {
 }
 
 impl ReplyRegistry {
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> (HashMap<TaskId, ReplyContext>, VecDeque<TaskId>) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
     pub fn new(capacity: usize) -> Self {
         assert!(capacity > 0);
         Self {
@@ -295,13 +300,26 @@ impl MatrixIngress {
             if bus.workflow_runtime_instance().is_none() {
                 return Err(crate::matrix::MatrixError::Storage);
             }
-            let conversation = resolve_conversation(
-                self.repository.as_ref(),
-                &event.room_id,
-                event.thread_root.as_deref(),
-            )
-            .await
-            .map_err(|_| crate::matrix::MatrixError::Storage)?;
+            // A replay must not create a conversation for the replay's thread.
+            // This lookup is not admission: the router still validates the winner.
+            let conversation_id = match self
+                .repository
+                .get_task(envelope.task_id)
+                .await
+                .map_err(|_| crate::matrix::MatrixError::Storage)?
+            {
+                Some(task) => task.conversation_id,
+                None => {
+                    resolve_conversation(
+                        self.repository.as_ref(),
+                        &event.room_id,
+                        event.thread_root.as_deref(),
+                    )
+                    .await
+                    .map_err(|_| crate::matrix::MatrixError::Storage)?
+                    .id
+                }
+            };
             let context = crate::bus::AdmissionContext {
                 transport: "matrix-workflow".into(),
                 external_event_id: event.event_id.clone(),
@@ -313,7 +331,7 @@ impl MatrixIngress {
             };
             match crate::matrix::router::route_workflow_with_context(
                 &envelope,
-                conversation.id,
+                conversation_id,
                 &self.registry,
                 store,
                 bus.as_ref(),
@@ -322,14 +340,17 @@ impl MatrixIngress {
             )
             .await
             {
-                Ok(task) => self.replies.insert(
-                    task.task_id,
-                    ReplyContext {
-                        room_id: event.room_id,
-                        thread_root: event.thread_root,
-                        event_id: event.event_id,
-                    },
-                ),
+                Ok(crate::matrix::router::WorkflowRouteOutcome::Inserted(task)) => {
+                    self.replies.insert(
+                        task.task_id,
+                        ReplyContext {
+                            room_id: event.room_id,
+                            thread_root: event.thread_root,
+                            event_id: event.event_id,
+                        },
+                    )
+                }
+                Ok(crate::matrix::router::WorkflowRouteOutcome::Replay(_)) => {}
                 Err(RouteError::Bus) => return Err(crate::matrix::MatrixError::Storage),
                 Err(_) => {}
             }
