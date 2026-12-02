@@ -6,6 +6,7 @@ pub(crate) struct Fixture {
     pub root: tempfile::TempDir,
     pub path: PathBuf,
     pub config: Config,
+    conversation: ConversationId,
 }
 impl Fixture {
     pub(crate) async fn new() -> Self {
@@ -29,7 +30,12 @@ impl Fixture {
             root.path().join("state.db"),root.path().join("sessions"),backend,root.path(),backend,root.path().join("prompts"),root.path()
         )).unwrap();
         let config = crate::config::load(&path).unwrap();
-        Self { root, path, config }
+        Self {
+            root,
+            path,
+            config,
+            conversation: ConversationId::generate(),
+        }
     }
     pub(crate) async fn start(&self, control: StartupControl) -> Result<AppRuntime, AppError> {
         Box::pin(AppRuntime::start_config_inner(
@@ -57,11 +63,18 @@ impl Fixture {
         let pool = runtime.pool.as_ref().unwrap();
         let repository = SqliteRepository::new(pool.clone());
         let conversation = Conversation {
-            id: ConversationId::generate(),
+            id: self.conversation,
             participants: vec![],
             external_ref: None,
         };
-        repository.insert_conversation(&conversation).await.unwrap();
+        if repository
+            .get_conversation(conversation.id)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            repository.insert_conversation(&conversation).await.unwrap();
+        }
         let id = TaskId::generate();
         let task = AgentTask {
             task_id: id,
@@ -79,7 +92,7 @@ impl Fixture {
             version: 0,
         };
         runtime.bus.as_ref().unwrap().submit(task).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(30), async {
+        let completed = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let count: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM task_events WHERE task_id=? AND status='completed'",
@@ -94,8 +107,17 @@ impl Fixture {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
-        .await
-        .expect("task must complete once");
+        .await;
+        if completed.is_err() {
+            let events: Vec<(String, String)> = sqlx::query_as(
+                "SELECT status,payload FROM task_events WHERE task_id=? ORDER BY seq",
+            )
+            .bind(id.to_string())
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            panic!("task must complete once; events={events:?}");
+        }
         id.to_string()
     }
 }
