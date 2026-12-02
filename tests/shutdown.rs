@@ -192,6 +192,7 @@ async fn entry_returns_ok_on_immediate_shutdown() {
     let config = ConfigFile::new();
     let result = guigu_agent_bridge::run_with_shutdown(&config.0, future::ready(Ok(()))).await;
     assert!(result.is_ok());
+    assert!(!config.0.parent().unwrap().join("state.db").exists());
 }
 
 #[tokio::test]
@@ -204,10 +205,24 @@ async fn entry_propagates_shutdown_error() {
     )
     .await;
 
+    assert!(!config.0.parent().unwrap().join("state.db").exists());
     match result {
         Err(Error::Application(guigu_agent_bridge::app::AppError::Shutdown(source))) => {
             assert_eq!(source.to_string(), "signal failure")
         }
         other => panic!("expected shutdown application error, got {other:?}"),
     }
+}
+
+#[test]
+fn r144_cli_shutdown_future_stays_bounded() {
+    fn size<T>(_: impl FnOnce() -> T) -> usize {
+        std::mem::size_of::<T>()
+    }
+    let bytes = size(|| guigu_agent_bridge::run_with_shutdown("unused", future::ready(Ok(()))));
+    eprintln!("R144 CLI future bytes={bytes}; before=105752");
+    assert!(
+        bytes < 65536,
+        "startup future embedded through the signal driver: {bytes}"
+    );
 }

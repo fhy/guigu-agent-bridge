@@ -517,6 +517,8 @@ impl AppRuntime {
         worker_time: WorkerTime,
         startup: StartupControl,
     ) -> Result<Self, AppError> {
+        let first_failure = Arc::new(Mutex::new(None));
+        startup.check(&first_failure)?;
         crate::offline_production_migration::check_runtime_discovery(&config.bridge.database)
             .map_err(|error| startup_io_error("runtime-discovery", error))?;
         prepare_directories(&config).map_err(AppError::Health)?;
@@ -796,7 +798,6 @@ impl AppRuntime {
         }
         let spawn_gate = crate::acp::AcpSpawnGate::for_generation(&runtime_instance);
         let assembly_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let first_failure = Arc::new(Mutex::new(None));
         let mut heartbeat = owns_runtime.then(|| {
             OwnerHeartbeat::start(
                 reliability.clone(),
@@ -1939,13 +1940,15 @@ where
     let config = crate::config::load(&path)?;
     let control = StartupControl::default();
     tokio::pin!(shutdown);
-    let start = AppRuntime::start_config_inner(
+    // Measured nested CLI startup future was 105712 bytes; keep the owned
+    // recovery future on the heap across the shutdown select boundary.
+    let start = Box::pin(AppRuntime::start_config_inner(
         path,
         config,
         Arc::new(crate::a2a::NoFault),
         WorkerTime::default(),
         control.clone(),
-    );
+    ));
     let Some(runtime) = startup_control::start_or_shutdown(start, &mut shutdown, &control).await?
     else {
         return Ok(());
