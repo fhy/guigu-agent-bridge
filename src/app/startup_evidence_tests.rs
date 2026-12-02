@@ -81,14 +81,20 @@ async fn r144_expired_owner_child() {
 async fn r144_departed_unknown_native_recovery_and_new_work() {
     let f = Fixture::new().await;
     let (server, stream) = native::server(&f).await;
-    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+    let unit = format!("r144-fixture-{}", uuid::Uuid::now_v7());
+    let output = tokio::process::Command::new("systemd-run")
+        .args(["--user", "--wait", "--pipe", "--collect", "--unit", &unit])
+        .arg(format!(
+            "--setenv=R144_FIXTURE_ROOT={}",
+            f.root.path().display()
+        ))
+        .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "app::runtime::startup_evidence_tests::r144_expired_owner_child",
             "--ignored",
             "--nocapture",
         ])
-        .env("R144_FIXTURE_ROOT", f.root.path())
         .kill_on_drop(true)
         .output()
         .await

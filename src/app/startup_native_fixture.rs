@@ -152,23 +152,28 @@ pub(super) async fn start(f: &Fixture, server: &MockServer) -> AppRuntime {
     ))
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(45), async {
+    let ready = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let state = runtime.health_state().snapshot().await;
             if state.readiness == crate::runtime::Readiness::Ready {
-                break;
+                return true;
             }
-            assert_ne!(
-                state.readiness,
-                crate::runtime::Readiness::RecoveryBlocked,
-                "{:?}",
-                state.diagnostic
-            );
+            if state.readiness == crate::runtime::Readiness::RecoveryBlocked {
+                return false;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .expect("native runtime ready");
+    .unwrap_or(false);
+    if !ready {
+        let diagnostic = runtime.health_state().snapshot().await;
+        let cleanup = runtime.shutdown().await;
+        panic!(
+            "native runtime not ready: {:?}, cleanup={cleanup:?}",
+            diagnostic.diagnostic
+        );
+    }
     runtime
 }
 
