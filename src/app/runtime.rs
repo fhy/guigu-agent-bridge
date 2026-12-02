@@ -1,3 +1,16 @@
+#[path = "owner_heartbeat.rs"]
+mod owner_heartbeat;
+#[path = "startup_control.rs"]
+mod startup_control;
+#[cfg(all(test, feature = "test-support"))]
+#[path = "startup_evidence_tests.rs"]
+mod startup_evidence_tests;
+#[cfg(all(test, feature = "test-support"))]
+#[path = "startup_lifecycle_tests.rs"]
+mod startup_lifecycle_tests;
+use owner_heartbeat::OwnerHeartbeat;
+use startup_control::StartupControl;
+
 #[path = "matrix_identity.rs"]
 mod matrix_identity;
 
@@ -288,7 +301,7 @@ pub struct AppRuntime {
     bus: Option<Arc<dyn crate::bus::Bus>>,
     worker: Option<tokio::task::JoinHandle<Result<(), crate::bus::WorkerError>>>,
     broadcaster: Option<tokio::task::JoinHandle<()>>,
-    heartbeat: Option<tokio::task::JoinHandle<()>>,
+    heartbeat: Option<OwnerHeartbeat>,
     outbox: Option<crate::app::OutboxDrainHandle>,
     output_drain: Option<crate::app::output_drain::OutputSetDrainHandle>,
     acp: Option<Arc<AcpDispatcherRouter>>,
@@ -458,6 +471,7 @@ impl AppRuntime {
             config,
             faults,
             WorkerTime::default(),
+            StartupControl::default(),
         )
         .await
     }
@@ -476,6 +490,7 @@ impl AppRuntime {
             config,
             faults,
             WorkerTime { clock, timer },
+            StartupControl::default(),
         )
         .await
     }
@@ -485,7 +500,14 @@ impl AppRuntime {
         a2a_faults: Arc<dyn crate::a2a::IngressFaultInjector>,
     ) -> Result<Self, AppError> {
         let config = crate::config::load(&path)?;
-        Self::start_config_inner(path, config, a2a_faults, WorkerTime::default()).await
+        Self::start_config_inner(
+            path,
+            config,
+            a2a_faults,
+            WorkerTime::default(),
+            StartupControl::default(),
+        )
+        .await
     }
 
     async fn start_config_inner(
@@ -493,6 +515,7 @@ impl AppRuntime {
         config: Config,
         a2a_faults: Arc<dyn crate::a2a::IngressFaultInjector>,
         worker_time: WorkerTime,
+        startup: StartupControl,
     ) -> Result<Self, AppError> {
         crate::offline_production_migration::check_runtime_discovery(&config.bridge.database)
             .map_err(|error| startup_io_error("runtime-discovery", error))?;
@@ -771,31 +794,52 @@ impl AppRuntime {
                     .map_err(|error| startup_reliability_error("runtime-owner-retry", error))?;
             }
         }
-        admission_guard
-            .revalidate()
-            .map_err(|error| startup_io_error("admission-revalidate", error))?;
-        drop(admission_guard);
         let spawn_gate = crate::acp::AcpSpawnGate::for_generation(&runtime_instance);
         let assembly_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        match Self::build(
-            path,
-            config,
-            pool.clone(),
-            reliability.clone(),
-            runtime_instance.clone(),
-            owns_runtime,
-            executable,
-            maintenance_lock.clone(),
-            recovery_scope.clone(),
-            a2a_faults,
-            spawn_gate.clone(),
-            Arc::clone(&assembly_started),
-            worker_time,
-        )
-        .await
-        {
+        let first_failure = Arc::new(Mutex::new(None));
+        let mut heartbeat = owns_runtime.then(|| {
+            OwnerHeartbeat::start(
+                reliability.clone(),
+                runtime_instance.clone(),
+                executable.clone(),
+                Duration::from_millis(config.bridge.owner_evidence_max_age_seconds * 1_000 / 3),
+                first_failure.clone(),
+            )
+        });
+        let result = async {
+            admission_guard
+                .revalidate()
+                .map_err(|error| startup_io_error("admission-revalidate", error))?;
+            drop(admission_guard);
+            startup.check(&first_failure)?;
+            Self::build(
+                path,
+                config,
+                pool.clone(),
+                reliability.clone(),
+                runtime_instance.clone(),
+                owns_runtime,
+                executable,
+                maintenance_lock.clone(),
+                recovery_scope.clone(),
+                a2a_faults,
+                spawn_gate.clone(),
+                Arc::clone(&assembly_started),
+                worker_time,
+                &mut heartbeat,
+                first_failure.clone(),
+                startup,
+            )
+            .await
+        }
+        .await;
+        match result {
             Ok(runtime) => Ok(runtime),
             Err(error) => {
+                let mut cleanup_completed = true;
+                if let Some(heartbeat) = heartbeat.take() {
+                    heartbeat.stop().await;
+                }
                 if owns_runtime && !assembly_started.load(std::sync::atomic::Ordering::Acquire) {
                     let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
                     let stopping = reliability
@@ -819,6 +863,7 @@ impl AppRuntime {
                             .await
                             .unwrap_or(false);
                     }
+                    cleanup_completed = completed;
                     tracing::warn!(
                         phase = "startup-abort-cleanup",
                         owner = %runtime_instance,
@@ -826,10 +871,22 @@ impl AppRuntime {
                         completed,
                         containment = false,
                         first_cause_preserved = true,
-                        "startup failed; cleanup did not establish final owner evidence"
+                        "startup failed; exact owner cleanup outcome recorded"
                     );
                 }
                 pool.close().await;
+                if matches!(error, AppError::Assembly("startup cancelled")) {
+                    if let Some(failure) = *first_failure.lock().unwrap_or_else(|e| e.into_inner())
+                    {
+                        return Err(AppError::RequiredOwner {
+                            component: failure.component,
+                            class: failure.class,
+                        });
+                    }
+                    if !cleanup_completed {
+                        return Err(AppError::Runtime);
+                    }
+                }
                 Err(error)
             }
         }
@@ -850,6 +907,9 @@ impl AppRuntime {
         spawn_gate: crate::acp::AcpSpawnGate,
         assembly_started: Arc<std::sync::atomic::AtomicBool>,
         worker_time: WorkerTime,
+        heartbeat: &mut Option<OwnerHeartbeat>,
+        first_failure: Arc<Mutex<Option<RequiredOwnerFailure>>>,
+        startup: StartupControl,
     ) -> Result<Self, AppError> {
         let reliability = reliability
             .with_runtime_executable(executable.clone())
@@ -949,11 +1009,24 @@ impl AppRuntime {
             emission = "startup-recovery-queues-recovered"
         );
 
+        startup.before_classification().await?;
+        startup.check(&first_failure)?;
+        let classification_started = Instant::now();
         let mut recovery = plan_recovery(repository_trait.as_ref()).await?;
+        tracing::info!(
+            phase = "recovery-plan",
+            elapsed_ms = classification_started.elapsed().as_millis() as u64
+        );
+        let admission_started = Instant::now();
         let mut admission_recovery = reliability
             .classify_admissions(4096)
             .await
             .map_err(|error| startup_reliability_error("admission-classification", error))?;
+        tracing::info!(
+            phase = "admission-classification",
+            elapsed_ms = admission_started.elapsed().as_millis() as u64
+        );
+        startup.check(&first_failure)?;
         if admission_recovery.eligible.len() > config.bridge.queue_capacity {
             admission_recovery.blocked = true;
         }
@@ -1008,7 +1081,9 @@ impl AppRuntime {
         health_state.set_insecure_a2a_peers(insecure_a2a_peers);
         health_state.set_recovery_blocked(recovery_blocked);
         health_state.set_recovery_diagnostic(recovery_diagnostic.line());
-        let first_failure = Arc::new(Mutex::new(None));
+        if let Some(heartbeat) = heartbeat.as_ref() {
+            health_state.register_required(heartbeat.alive.clone());
+        }
         let mut runtime = Self {
             _maintenance_lock: Some(maintenance_lock),
             pool: Some(pool.clone()),
@@ -1020,7 +1095,7 @@ impl AppRuntime {
             bus: None,
             worker: None,
             broadcaster: None,
-            heartbeat: None,
+            heartbeat: heartbeat.take(),
             outbox: None,
             output_drain: None,
             acp: None,
@@ -1036,95 +1111,7 @@ impl AppRuntime {
         };
         assembly_started.store(true, std::sync::atomic::Ordering::Release);
         let assembly_result: Result<(), AppError> = async {
-            if owns_runtime {
-                let heartbeat_store = reliability.clone();
-                let heartbeat_token = runtime_instance.clone();
-                let heartbeat_interval =
-                    Duration::from_millis(config.bridge.owner_evidence_max_age_seconds * 1_000 / 3);
-                let heartbeat_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-                runtime
-                    .health_state
-                    .register_required(heartbeat_alive.clone());
-                let owner = required_owner(
-                    runtime.health_state.clone(),
-                    first_failure.clone(),
-                    "owner-heartbeat",
-                    heartbeat_alive,
-                );
-                let heartbeat_failure = first_failure.clone();
-                runtime.heartbeat = Some(tokio::spawn(async move {
-                    let _owner = owner;
-                    let mut tick = tokio::time::interval(heartbeat_interval);
-                    loop {
-                        tick.tick().await;
-                        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-                        let evidence = crate::storage::RuntimeOwnerEvidence::capture().unwrap_or(
-                            crate::storage::RuntimeOwnerEvidence {
-                                pid: 0,
-                                proc_starttime: 0,
-                                boot_id: String::new(),
-                                boottime_ns: 0,
-                            },
-                        );
-                        let validation_started = Instant::now();
-                        let heartbeat_fingerprint = match executable.validate_with_reason().await {
-                            Ok(fingerprint) => fingerprint,
-                            Err(reason) => {
-                                emit_owner_heartbeat_diagnostic(
-                                    "validation",
-                                    reason,
-                                    validation_started.elapsed(),
-                                );
-                                // Preserve the durable unknown transition on failed identity.
-                                String::new()
-                            }
-                        };
-                        let publication_started = Instant::now();
-                        let publication = heartbeat_store
-                            .publish_owner_heartbeat_diagnostic(
-                                &heartbeat_token,
-                                &heartbeat_fingerprint,
-                                &now,
-                                &evidence,
-                            )
-                            .await;
-                        let refusal_reason = match publication {
-                            Ok(crate::storage::OwnerHeartbeatOutcome::Published) => None,
-                            Ok(crate::storage::OwnerHeartbeatOutcome::NoOwner) => {
-                                Some("owner-missing")
-                            }
-                            Ok(crate::storage::OwnerHeartbeatOutcome::EvidenceRefused(reason)) => {
-                                Some(reason)
-                            }
-                            Err(crate::storage::ReliabilityError::Sql(ref error)) => {
-                                emit_owner_heartbeat_diagnostic(
-                                    "sql",
-                                    crate::storage::recovery_eligibility::diagnostics::class(error),
-                                    publication_started.elapsed(),
-                                );
-                                Some("sql-error")
-                            }
-                            Err(crate::storage::ReliabilityError::Malformed) => Some("malformed"),
-                            Err(_) => Some("storage-error"),
-                        };
-                        if let Some(reason) = refusal_reason {
-                            emit_owner_heartbeat_diagnostic(
-                                "publication",
-                                reason,
-                                publication_started.elapsed(),
-                            );
-                            retain_failure(
-                                &heartbeat_failure,
-                                RequiredOwnerFailure {
-                                    component: "owner-heartbeat",
-                                    class: "persistence-refused",
-                                },
-                            );
-                            break;
-                        }
-                    }
-                }));
-            }
+            startup.check(&first_failure)?;
             // Bind the loopback health listener before Matrix restore/proof.  Health
             // remains false until the existing state predicates transition, but the
             // endpoint is observable while startup is blocked on external/runtime
@@ -1165,6 +1152,7 @@ impl AppRuntime {
                 match matrix_identity::restore(&config, &runtime.health_state, generation).await {
                     Ok(client) => Some(client),
                     Err(()) => {
+                        startup.check(&first_failure)?;
                         runtime.health_state.set_owner(OwnerState::Running);
                         return Ok(());
                     }
@@ -1234,6 +1222,7 @@ impl AppRuntime {
                 dispatchers = dispatchers.with(TransportType::A2a, Arc::new(a2a));
             }
 
+            startup.check(&first_failure)?;
             let (event_sink, events) = MpscEventSink::new(config.bridge.event_capacity);
             let event_sink: Arc<dyn crate::bus::EventSink> = Arc::new(event_sink);
             let default_timeout = chrono::Duration::from_std(Duration::from_secs(
@@ -1267,6 +1256,7 @@ impl AppRuntime {
                 ));
             }
             for (task_id, revision) in admission_recovery.eligible {
+                startup.check(&first_failure)?;
                 let parsed = task_id
                     .parse()
                     .map_err(|_| startup_runtime_error("admission-task-id", "invalid-state"))?;
@@ -1352,6 +1342,7 @@ impl AppRuntime {
                 ));
             }
 
+            startup.check(&first_failure)?;
             let matrix = if let Some(client) = matrix_client {
                 let (active, sync) = super::matrix_recovery::prepare_sync(
                     client,
@@ -1430,6 +1421,7 @@ impl AppRuntime {
                     recovery_scope.clone(),
                 )
                 .await?;
+                startup.check(&first_failure)?;
                 let outbox = crate::app::OutboxDrain::new(outbox_store, outbox_sender, 64);
                 let outbox_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
                 runtime.health_state.register_required(outbox_alive.clone());
@@ -1532,6 +1524,7 @@ impl AppRuntime {
             runtime
                 .health_state
                 .register_required(Arc::clone(&worker_alive));
+            startup.check(&first_failure)?;
             let worker_failure = Arc::clone(&first_failure);
             runtime.worker = Some(spawn_task_worker(
                 async move { worker.run().await },
@@ -1591,6 +1584,7 @@ impl AppRuntime {
                     .map_err(|_| AppError::Assembly("A2A listener startup failed"))?,
                 );
             }
+            startup.check(&first_failure)?;
             runtime.health_state.set_adapter_ready(true);
             runtime.health_state.set_owner(OwnerState::Running);
             Ok(())
@@ -1604,6 +1598,9 @@ impl AppRuntime {
                 first_cause_preserved = true,
                 "startup assembly failed; owned cleanup finished"
             );
+            if matches!(error, AppError::Assembly("startup cancelled")) {
+                cleanup?;
+            }
             return Err(error);
         }
         Ok(runtime)
@@ -1650,8 +1647,7 @@ impl AppRuntime {
         let mut matrix_lease = None;
         self.health_state.set_owner(OwnerState::Stopping);
         if let Some(heartbeat) = self.heartbeat.take() {
-            heartbeat.abort();
-            let _ = heartbeat.await;
+            heartbeat.stop().await;
         }
         if let Some(token) = self.runtime_instance.as_deref() {
             let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
@@ -1939,7 +1935,21 @@ pub async fn run_config_with_shutdown<F>(
 where
     F: Future<Output = std::io::Result<()>>,
 {
-    let runtime = AppRuntime::start(path).await?;
+    let path = path.as_ref().to_path_buf();
+    let config = crate::config::load(&path)?;
+    let control = StartupControl::default();
+    tokio::pin!(shutdown);
+    let start = AppRuntime::start_config_inner(
+        path,
+        config,
+        Arc::new(crate::a2a::NoFault),
+        WorkerTime::default(),
+        control.clone(),
+    );
+    let Some(runtime) = startup_control::start_or_shutdown(start, &mut shutdown, &control).await?
+    else {
+        return Ok(());
+    };
     let shutdown_result;
     #[cfg(unix)]
     {
@@ -1951,7 +1961,6 @@ where
                 return Err(AppError::Shutdown(error));
             }
         };
-        tokio::pin!(shutdown);
         shutdown_result = loop {
             tokio::select! {
                 result = &mut shutdown => {
@@ -2214,6 +2223,14 @@ enabled = true
         );
 
         let gate = crate::acp::AcpSpawnGate::for_generation(&instance);
+        let first_failure = Arc::new(std::sync::Mutex::new(None));
+        let mut heartbeat = Some(super::OwnerHeartbeat::start(
+            reliability.clone(),
+            instance.clone(),
+            executable.clone(),
+            Duration::from_secs(10),
+            first_failure.clone(),
+        ));
         let build = AppRuntime::build(
             config_path,
             config,
@@ -2228,6 +2245,9 @@ enabled = true
             gate,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             super::WorkerTime::default(),
+            &mut heartbeat,
+            first_failure,
+            super::StartupControl::default(),
         );
         tokio::pin!(build);
         let address = format!("127.0.0.1:{health_port}");
@@ -2569,6 +2589,9 @@ enabled = true
             gate,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             super::WorkerTime::default(),
+            &mut None,
+            Arc::new(std::sync::Mutex::new(None)),
+            super::StartupControl::default(),
         )
         .await;
         assert!(matches!(result, Err(AppError::Runtime)));
