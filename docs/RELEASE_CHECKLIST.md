@@ -1,5 +1,8 @@
 # Release Checklist
 
+Current local candidate: [v0.2.30](RELEASE-0.2.30.md), schema28.
+No installed-version or encrypted-use acceptance is implied by source review.
+
 This order is mandatory. Publication and production are separate authorizations.
 
 1. Complete design, implementation and staging review.

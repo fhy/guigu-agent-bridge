@@ -1,5 +1,26 @@
 # Configuration Reference
 
+## Structured workflow principals
+
+`transports.matrix.workflow_principals` defaults to an empty list, denying all
+structured `workflow.v1` senders. Each entry maps an exact Matrix `user_id` to a
+declared `agent_id` and an existing workflow `role`; normal chat/admin allowlists
+do not grant these roles. Ordinary chat continues through its existing admission.
+
+```toml
+[[transports.matrix.workflow_principals]]
+user_id = "@workflow-sender:example.org"
+agent_id = "coordinator"
+role = "coordinator"
+```
+
+Declare and enable the corresponding agent before enabling this mapping; roles are
+`coordinator`, `developer`, `reviewer` or `observer`. Authorize only the required
+sender and role. Duplicate senders/endpoints and unknown or disabled agents are rejected.
+HotConfig validates and replaces the policy atomically; invalid reload retains the
+old configuration. Already admitted work retains its durable identity. A full or
+closed workflow queue never falls back to ordinary chat admission.
+
 ## Owner-evidence freshness
 
 `bridge.owner_evidence_max_age_seconds` is optional (default 30) and must be

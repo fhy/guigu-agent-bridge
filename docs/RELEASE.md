@@ -1,17 +1,21 @@
 # Release Checklist
 
-## Current local candidate: v0.2.29
+## Current local candidate: v0.2.30
 
-Version `0.2.29` is prepared locally, not published or deployed. See
-[candidate notes](RELEASE-0.2.29.md) for the public-mainline lifecycle
-repairs and validation limits. Schema remains 26, identical to v0.2.28; this
-candidate adds no migration or dependency change. An unresolved `sending` row
-is not made complete by installing or restarting this version.
+Version `0.2.30` prepares the accepted ordinary and structured-workflow recovery
+changes. See [candidate notes](RELEASE-0.2.30.md). Public publication, installation
+and encrypted acceptance of this exact artifact are separate delivery steps.
 
+The candidate embeds migrations 0001–0028, adding two migrations after v0.2.29's
+schema26. An eligible native store can apply the embedded migrations at startup;
+existing stores must first pass the documented discovery and ownership checks.
+Do not automatically upgrade a retained pair, bypass a refusal or run an old
+schema26 binary on schema28. No downgrade migration exists. Preserve a complete
+matched device/database/session/crypto generation and account for later external
+effects before considering rollback; an unknown business outcome stays unknown.
+
+The checklist below is historical guidance, not the current schema contract.
 Publication and deployment require exact reviewed artifacts and separate execution.
-The checklist below is historical guidance; its schema/rollback details do not apply
-to the current candidate. Preserve a complete device/database/session/crypto pair;
-never infer authority to replay unresolved effects from an upgrade or rollback.
 
 ## Historical v0.2.1 checklist
 
