@@ -151,23 +151,30 @@ pub(crate) async fn no_work(pool: &SqlitePool) {
     }
 }
 
+pub(crate) async fn cancellation_observer(f: &Fixture) -> SqlitePool {
+    let pool = f.pool().await;
+    crate::storage::migrate(&pool).await.unwrap();
+    pool
+}
+
 pub(crate) async fn shutdown_after_registration(
-    database: PathBuf,
+    pool: SqlitePool,
     fail_stop: bool,
 ) -> std::io::Result<()> {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    // Observe an already prepared fixture through one connection. Opening a new
+    // WAL connection during first migration is not part of signal delivery.
+    tokio::time::timeout(Duration::from_secs(120), async {
         loop {
-            if database.exists() {
-                let pool=crate::storage::connect(&database).await.unwrap();
-                let count=sqlx::query_scalar::<_,i64>("SELECT count(*) FROM runtime_owner_evidence WHERE evidence_revision>=2 AND state='live'").fetch_one(&pool).await.unwrap_or(0);
-                if count>0 && fail_stop {
+            let count=sqlx::query_scalar::<_,i64>("SELECT count(*) FROM runtime_owner_evidence WHERE evidence_revision>=2 AND state='live'").fetch_one(&pool).await.unwrap();
+            if count>0 {
+                if fail_stop {
                     sqlx::query("CREATE TRIGGER r144_fail_stop BEFORE UPDATE ON runtime_instances WHEN NEW.state='stopped' BEGIN SELECT RAISE(ABORT,'injected finalization failure'); END").execute(&pool).await.unwrap();
                 }
-                pool.close().await;
-                if count>0 { break; }
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await.expect("registered live owner");
+    pool.close().await;
     Ok(())
 }

@@ -109,8 +109,8 @@ async fn r144_shutdown_during_start_joins_owner_before_return() {
     let f = Fixture::new().await;
     let mut control = StartupControl::default();
     control.recovery_delay = Duration::from_secs(90);
-    let database = f.config.bridge.database.clone();
-    let shutdown = shutdown_after_registration(database, false);
+    let observer = cancellation_observer(&f).await;
+    let shutdown = shutdown_after_registration(observer, false);
     tokio::pin!(shutdown);
     let start = f.start(control.clone());
     let result = startup_control::start_or_shutdown(start, &mut shutdown, &control)
@@ -147,7 +147,8 @@ async fn r144_cancellation_reports_failed_finalization() {
     let f = Fixture::new().await;
     let mut control = StartupControl::default();
     control.recovery_delay = Duration::from_secs(90);
-    let shutdown = shutdown_after_registration(f.config.bridge.database.clone(), true);
+    let observer = cancellation_observer(&f).await;
+    let shutdown = shutdown_after_registration(observer, true);
     tokio::pin!(shutdown);
     let result =
         startup_control::start_or_shutdown(f.start(control.clone()), &mut shutdown, &control).await;
