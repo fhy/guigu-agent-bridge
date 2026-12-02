@@ -123,7 +123,10 @@ async fn sigterm_gracefully_stops_the_owner_and_allows_the_next_generation() {
                 .unwrap(),
         );
         let ready = format!("http://127.0.0.1:{port}/ready");
-        let readiness = tokio::time::timeout(Duration::from_secs(30), async {
+        // Startup executable capture has an existing 90-second budget. This
+        // fixture deadline includes that pre-owner work; owner freshness remains
+        // the production 30 seconds and is asserted by R144's delayed tests.
+        let readiness = tokio::time::timeout(Duration::from_secs(120), async {
             loop {
                 if reqwest::get(&ready)
                     .await
