@@ -152,7 +152,15 @@ impl ReliabilityStore {
             .bind(now).bind(token).bind(revision - 1).execute(&mut *transaction).await?;
         let identity = evidence_identity(&mut transaction, token, revision).await?;
         writer::inserted(&mut transaction, self.recovery.as_ref(), &identity).await?;
-        if valid {
+        if valid && self.recovery.is_none() {
+            // In a scoped Matrix recovery generation, owner evidence is the
+            // liveness source of truth. Do not rewrite runtime_instances' audit
+            // heartbeat_at field: that metadata is part of its legacy lineage
+            // digest, and changing it would force every historical evidence
+            // parent through the expensive refresh path on every tick. The
+            // owner row was still authenticated by prepare_mutation above;
+            // ordinary (unscoped) generations retain the historical heartbeat
+            // update and full lineage completion.
             sqlx::query("UPDATE runtime_instances SET heartbeat_at=? WHERE instance_token=? AND state='active'")
                 .bind(now).bind(token).execute(&mut *transaction).await?;
             writer::complete_mutation(&mut transaction, self.recovery.as_ref(), owner_mutation)

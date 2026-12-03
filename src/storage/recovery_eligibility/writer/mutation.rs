@@ -187,7 +187,20 @@ pub(super) async fn refresh_references(
     mutation: &Mutation,
     snapshot: &inventory::Snapshot,
 ) -> Result<(), sqlx::Error> {
-    let rows = sqlx::query("SELECT original_revision,original_digest,parent_relations,disposition,context_kind,context_generation,admin_operation_id,plan_digest,matrix_operation_id,origin_generation,table_name,canonical_pk FROM offline_recovery_rows AS classification WHERE disposition IN ('eligible_new','eligible_preserved') AND NOT EXISTS (SELECT 1 FROM offline_recovery_workspace_deletions AS deletion WHERE deletion.table_name=classification.table_name AND deletion.canonical_pk=classification.canonical_pk)")
+    // No persisted table has runtime_owner_evidence as a foreign or semantic
+    // parent. Its classification therefore cannot have descendants whose
+    // parent digest needs refreshing; avoid walking the entire audit ledger on
+    // every heartbeat revision.
+    if mutation.identity.table == "runtime_owner_evidence" {
+        return Ok(());
+    }
+    // Only rows whose parent relation names the mutated identity can change.
+    // This keeps owner heartbeat evidence publication independent of unrelated
+    // historical lineage while retaining the exact per-row CAS and context
+    // validation below.
+    let rows = sqlx::query("SELECT original_revision,original_digest,parent_relations,disposition,context_kind,context_generation,admin_operation_id,plan_digest,matrix_operation_id,origin_generation,table_name,canonical_pk FROM offline_recovery_rows AS classification WHERE disposition IN ('eligible_new','eligible_preserved') AND NOT EXISTS (SELECT 1 FROM offline_recovery_workspace_deletions AS deletion WHERE deletion.table_name=classification.table_name AND deletion.canonical_pk=classification.canonical_pk) AND EXISTS (SELECT 1 FROM json_each(classification.parent_relations) AS parent WHERE json_extract(parent.value,'$.identity.table')=? AND json_extract(parent.value,'$.identity.key')=?)")
+        .bind(&mutation.identity.table)
+        .bind(&mutation.identity.key)
         .fetch_all(&mut *connection).await?;
     for row in rows {
         let encoded: String = row.try_get("parent_relations")?;
