@@ -130,11 +130,10 @@ pub(crate) async fn values(
         .iter()
         .map(|column| encoded(column.get("name")))
         .collect::<Vec<_>>();
-    // Preserve exact encoded-key comparison, while letting the receipt primary key
-    // avoid an O(n) scan for each member of a bounded recovery batch.
-    let indexed = (identity.table == "matrix_recovery_receipts")
-        .then(|| keys.iter().map(|k| text_key(k)).collect::<Option<Vec<_>>>())
-        .flatten();
+    // Preserve exact encoded-key comparison, while letting bounded recovery
+    // rows use their typed primary-key index. The encoded predicates remain the
+    // authority for canonical representation and type validation.
+    let indexed = indexed_values(&identity.table, &primary, &keys);
     let mut predicates = primary
         .iter()
         .map(|(_, column)| format!("{}=?", encoded(column)))
@@ -157,7 +156,10 @@ pub(crate) async fn values(
         query = query.bind(key);
     }
     for value in indexed.into_iter().flatten() {
-        query = query.bind(value);
+        query = match value {
+            IndexedValue::Text(value) => query.bind(value),
+            IndexedValue::Integer(value) => query.bind(value),
+        };
     }
     let row = query
         .fetch_optional(&mut *connection)
@@ -321,13 +323,63 @@ async fn foreign_keys(
 }
 
 fn text_key(key: &str) -> Option<String> {
-    let hex = key.strip_prefix("text:")?;
+    let bytes = encoded_bytes(key, "text:")?;
+    String::from_utf8(bytes).ok()
+}
+
+fn integer_key(key: &str) -> Option<i64> {
+    let bytes = encoded_bytes(key, "integer:")?;
+    let text = String::from_utf8(bytes).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    let value = text.parse::<i64>().ok()?;
+    (value.to_string() == text).then_some(value)
+}
+
+fn encoded_bytes(key: &str, prefix: &str) -> Option<Vec<u8>> {
+    let hex = key.strip_prefix(prefix)?;
     if hex.len() % 2 != 0 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let bytes = (0..hex.len())
+    (0..hex.len())
         .step_by(2)
         .map(|n| u8::from_str_radix(&hex[n..n + 2], 16).ok())
-        .collect::<Option<Vec<_>>>()?;
-    String::from_utf8(bytes).ok()
+        .collect()
 }
+
+enum IndexedValue {
+    Text(String),
+    Integer(i64),
+}
+
+fn indexed_values(
+    table: &str,
+    primary: &[(i64, String)],
+    keys: &[String],
+) -> Option<Vec<IndexedValue>> {
+    match table {
+        "matrix_recovery_receipts" if primary.len() == keys.len() => keys
+            .iter()
+            .map(|key| text_key(key).map(IndexedValue::Text))
+            .collect(),
+        "runtime_owner_evidence"
+            if primary.iter().map(|(_, name)| name.as_str()).eq([
+                "instance_token",
+                "runtime_generation",
+                "evidence_revision",
+            ]) && keys.len() == 3 =>
+        {
+            Some(vec![
+                IndexedValue::Text(text_key(&keys[0])?),
+                IndexedValue::Integer(integer_key(&keys[1])?),
+                IndexedValue::Integer(integer_key(&keys[2])?),
+            ])
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "inventory_lookup_tests.rs"]
+mod tests;

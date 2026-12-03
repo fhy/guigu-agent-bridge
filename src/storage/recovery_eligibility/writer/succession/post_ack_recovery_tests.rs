@@ -138,3 +138,161 @@ async fn r141_g14b_contained_not_actionable() {
         cleanup(f, &format!("G14b contained optional={optional}: raw plan preserved, reads unchanged")).await;
     }
 }
+
+#[tokio::test]
+async fn r143_scaled_history_publication_and_consumers() {
+    use crate::storage::RuntimeOwnerEvidence;
+    let f = tests::fixture_with_options(false, false).await;
+    let context = crate::storage::recovery_eligibility::readback_nonadmin(&f.pool, true)
+        .await
+        .unwrap();
+    let local = RecoveryScope::new(context.clone(), EffectDomain::Local, None);
+    let store = ReliabilityStore::with_recovery(f.pool.clone(), local);
+    // Generate a real contiguous owner history through the scoped producer. No
+    // forged classifications, migration edits, or retained database copies.
+    for revision in 0..1023 {
+        // Keep the fixture's live component authority valid while constructing
+        // history; do not extend or bypass the production lease deadline.
+        if revision % 16 == 0 {
+            for component in ["MatrixSync", "OutboxDrain"] {
+                f.store
+                    .renew_component_lease(
+                        component,
+                        "owner",
+                        f.epoch,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(
+            store
+                .publish_owner_heartbeat(
+                    "owner",
+                    &RuntimeOwnerEvidence::fingerprint().unwrap(),
+                    &chrono::Utc::now().to_rfc3339(),
+                    &RuntimeOwnerEvidence::capture().unwrap(),
+                )
+                .await
+                .unwrap()
+        );
+    }
+    assert!(
+        store
+            .stopping_runtime("owner", &chrono::Utc::now().to_rfc3339())
+            .await
+            .unwrap()
+    );
+    let scope = RecoveryScope::new(
+        context,
+        EffectDomain::Matrix,
+        Some(crate::storage::recovery_eligibility::LiveFence {
+            component: "MatrixSync".into(),
+            owner: "owner".into(),
+            epoch: f.epoch,
+        }),
+    );
+    let mut tx = writer::begin(&f.pool, Some(&scope)).await.unwrap();
+    let owner = state::read(&mut tx).await.unwrap().unwrap().owner;
+    assert_eq!(owner.revision, 1025);
+    let before = inventory::identities(&mut tx).await.unwrap();
+    let id = seed_ack(&mut tx, &owner).await;
+    seed_optional(&mut tx, &id).await;
+    let new: Vec<_> = inventory::identities(&mut tx)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|id| !before.contains(id))
+        .collect();
+    for table in [
+        "agents",
+        "conversations",
+        "tasks",
+        "sessions",
+        "deliveries",
+        "task_admissions",
+        "execution_leases",
+        "delivery_dispositions",
+        "task_continuations",
+        "workspace_claims",
+    ] {
+        for id in new.iter().filter(|id| id.table == table) {
+            writer::inserted(&mut tx, Some(&scope), id).await.unwrap();
+        }
+    }
+    readback::inventory(&mut tx, &scope.context())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    let frozen = state::read(&mut tx).await.unwrap().unwrap();
+    tx.rollback().await.unwrap();
+    let proof = modeled_proof(&frozen);
+    let baseline = pool_snapshot(&f).await;
+    let calls = Cell::new(0);
+    let error = publish(&f.pool, &frozen, &proof, &[], || {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            Err(state::refuse("r143-late-rollback"))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("r143-late-rollback"), "{error}");
+    assert_eq!(calls.get(), 2);
+    assert_eq!(pool_snapshot(&f).await, baseline);
+    assert!(
+        !confirmed(&f.root.path().join("state.db"), &frozen, &proof)
+            .await
+            .unwrap()
+    );
+    publish(&f.pool, &frozen, &proof, &[], || Ok(()))
+        .await
+        .unwrap();
+    assert!(
+        confirmed(&f.root.path().join("state.db"), &frozen, &proof)
+            .await
+            .unwrap()
+    );
+    let context = crate::storage::recovery_eligibility::readback_nonadmin(&f.pool, true)
+        .await
+        .unwrap();
+    let scope = RecoveryScope::new(context, EffectDomain::Local, None);
+    let baseline = pool_snapshot(&f).await;
+    for _ in 0..2 {
+        let mut tx = f.pool.begin().await.unwrap();
+        assert!(state::read(&mut tx).await.unwrap().is_none());
+        let after = history::read_contained(&mut tx, "owner", &scope.context())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.attempt.identity, id);
+        assert_eq!(after.attempt.disposition_state, "outcome_unknown");
+        tx.rollback().await.unwrap();
+        assert_reads(&f, Some(scope.clone()), true, true).await;
+        assert_reads(&f, None, true, false).await;
+        assert!(
+            confirmed(&f.root.path().join("state.db"), &frozen, &proof)
+                .await
+                .unwrap()
+        );
+        assert_eq!(pool_snapshot(&f).await, baseline);
+    }
+    // A single historical revision's digest drift must still block all readers.
+    sqlx::query("UPDATE runtime_owner_evidence SET child_snapshot='tampered' WHERE instance_token='owner' AND evidence_revision=512")
+        .execute(&f.pool).await.unwrap();
+    let corrupted = pool_snapshot(&f).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    assert!(state::read(&mut tx).await.is_err());
+    tx.rollback().await.unwrap();
+    assert!(!matches!(
+        confirmed(&f.root.path().join("state.db"), &frozen, &proof).await,
+        Ok(true)
+    ));
+    assert_errors(&f, scope).await;
+    assert_eq!(pool_snapshot(&f).await, corrupted);
+    cleanup(f,"R143 1026 revisions: State/history/publish/confirmed/admission/runtime, late rollback, repeated reads and old-revision tamper refusal").await;
+}
