@@ -12,6 +12,9 @@ use recovery_fixture::{seed_ack, assert_reads, foreign_work, assert_errors, corr
 mod classified;
 use classified::{changes, cleanup};
 
+#[path = "post_ack_heartbeat_contract_tests.rs"]
+mod heartbeat_contract;
+
 const TASK: &str = "10000000-0000-4000-8000-000000000001";
 const DELIVERY: &str = "10000000-0000-4000-8000-000000000002";
 const ENDPOINT: &str = "10000000-0000-4000-8000-000000000003";
