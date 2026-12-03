@@ -2099,7 +2099,7 @@ impl LeasedAcpDispatcher {
                 .signed_duration_since(now)
                 .to_std()
                 .unwrap_or(Duration::ZERO);
-            let heartbeat = (self.policy.lease_ttl / 2).max(Duration::from_millis(1));
+            let heartbeat = self.lease_delay(guard.lease());
             tokio::select! {
                 biased;
                 command=cancel.recv()=>{
@@ -2119,14 +2119,14 @@ impl LeasedAcpDispatcher {
                         let observed=u64::try_from(chunk.len()).unwrap_or(u64::MAX);
                         let at=self.clock.now();
                         self.store.record_activity_with_generation(guard.lease(),state.revision,&state.runtime_generation,observed,at).await.map_err(Self::execution_error)?;
-                        let renewed=self.renew_execution_lease(request,guard.lease(),at).await?;
+                        let renewed=self.renew_execution_lease(request,guard.lease()).await?;
                         guard.replace(renewed);last_activity=at;
                     }
                     None=>break,
                 },
                 _=self.timer.sleep(heartbeat)=>{
                     let at=self.clock.now();
-                    let renewed=self.renew_execution_lease(request,guard.lease(),at).await?;
+                    let renewed=self.renew_execution_lease(request,guard.lease()).await?;
                     self.store.record_activity_with_generation(guard.lease(),state.revision,&state.runtime_generation,0,at).await.map_err(Self::execution_error)?;
                     guard.replace(renewed);
                 }
@@ -2173,22 +2173,21 @@ impl LeasedAcpDispatcher {
             if let Err(error) = self.policy.check(&state, now, task_deadline) {
                 return self.exhaust(&mut guard, &state, error, defer).await;
             }
-            let renewed = self
-                .store
-                .renew(guard.lease(), now, self.policy.lease_ttl)
-                .await
-                .map_err(Self::execution_error)?;
+            let renewed = self.renew_execution_lease(request, guard.lease()).await?;
             guard.replace(renewed);
-            state = self
-                .store
-                .claim_turn_with_generation(
-                    guard.lease(),
-                    state.revision,
-                    &state.runtime_generation,
-                    now,
+            let identity = guard.lease().clone();
+            let (claimed, ownership) = self
+                .during_setup(
+                    guard.lease.as_mut().expect("armed lease"),
+                    self.store.claim_turn_with_generation(
+                        &identity,
+                        state.revision,
+                        &state.runtime_generation,
+                        self.clock.now(),
+                    ),
                 )
-                .await
-                .map_err(Self::execution_error)?;
+                .await;
+            state = ownership.and(claimed).map_err(Self::execution_error)?;
             self.metrics.increment(Metric::TurnStarted);
             let result = self
                 .run_turn(request, &mut guard, &state, cancel, defer)
@@ -2591,15 +2590,30 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                         "workflow identity mismatch",
                     ));
                 }
-                let claimed = queue_store
-                    .claim_workflow_queue(identity, &lease, &ts(self.clock.now()))
+                let identity_lease = lease.clone();
+                let claim_time = ts(self.clock.now());
+                let (claimed, ownership) = self
+                    .during_setup(
+                        &mut lease,
+                        queue_store.claim_workflow_queue(identity, &identity_lease, &claim_time),
+                    )
                     .await;
                 let started = match claimed {
-                    Ok(context) => {
-                        queue_store
-                            .start_workflow_queue(&context, &ts(self.clock.now()))
-                            .await
+                    Ok(context) if ownership.is_ok() => {
+                        let start_time = ts(self.clock.now());
+                        let (started, ownership) = self
+                            .during_setup(
+                                &mut lease,
+                                queue_store.start_workflow_queue(&context, &start_time),
+                            )
+                            .await;
+                        if ownership.is_err() {
+                            Err(crate::storage::ReliabilityError::WorkflowConflict)
+                        } else {
+                            started
+                        }
                     }
+                    Ok(_) => Err(crate::storage::ReliabilityError::WorkflowConflict),
                     Err(error) => Err(error),
                 };
                 match started {
@@ -2622,11 +2636,17 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                 queue_lease: queue.as_ref(),
                 ..request
             };
-            if let Err(error) = self
-                .store
-                .claim_workspaces(&lease, &self.workspace_paths)
-                .await
-            {
+            let mut delivery_owner = self.clone();
+            delivery_owner.store = delivery_owner.store.clone().with_queue(queue.clone());
+            let identity_lease = lease.clone();
+            let (claimed, ownership) = delivery_owner
+                .during_setup(
+                    &mut lease,
+                    self.store
+                        .claim_workspaces(&identity_lease, &self.workspace_paths),
+                )
+                .await;
+            if let Err(error) = claimed {
                 let released = self
                     .store
                     .release(&lease, ReleaseDisposition::Released, self.clock.now())
@@ -2637,12 +2657,18 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                 }
                 return Err(Self::execution_error(error));
             }
-            let mut delivery_owner = self.clone();
-            delivery_owner.store = delivery_owner.store.clone().with_queue(queue.clone());
-            if let Err(error) = delivery_owner
-                .deliver_with_renewal(request.clone(), &mut lease)
-                .await
-            {
+            let delivery_result = match ownership {
+                Ok(()) => {
+                    delivery_owner
+                        .deliver_with_renewal(request.clone(), &mut lease)
+                        .await
+                }
+                Err(error) => {
+                    tracing::error!(task_id = %request.task.task_id, stage = "workspace-lease", error = %error, "ownership lost before ACP; retaining exact terminal cleanup");
+                    Err(DispatchError::RecoveryNeeded)
+                }
+            };
+            if let Err(error) = delivery_result {
                 self.pending
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -2662,15 +2688,19 @@ impl TaskDispatcher for LeasedAcpDispatcher {
                     sqlx::Error::Protocol("test-continuation-write-fault".into()),
                 )))
             } else {
-                self.store
-                    .begin_continuation(
-                        &lease,
-                        request.delivery_id,
-                        &request.task.text,
-                        self.clock.now(),
+                let identity_lease = lease.clone();
+                let (result, ownership) = delivery_owner
+                    .during_setup(
+                        &mut lease,
+                        self.store.begin_continuation(
+                            &identity_lease,
+                            request.delivery_id,
+                            &request.task.text,
+                            self.clock.now(),
+                        ),
                     )
-                    .await
-                    .err()
+                    .await;
+                ownership.and(result).err()
             };
             if let Some(error) = continuation_error {
                 tracing::error!(task_id = %request.task.task_id, delivery_id = %request.delivery_id, stage = "continuation-setup", fence = lease.fence, lease_expired = self.clock.now() >= lease.expires_at, acknowledged = true, "continuation setup failed before any task prompt; preserving recovery state");

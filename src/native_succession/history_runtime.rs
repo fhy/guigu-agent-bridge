@@ -334,3 +334,6 @@ async fn refuses_history_drift(f: &Fixture, server: &MockServer, pool: &sqlx::Sq
     assert_eq!(server.received_requests().await.unwrap().len(), requests);
     sqlx::query("UPDATE runtime_owner_evidence SET child_snapshot=? WHERE instance_token='controlled-0' AND is_current=1").bind(saved).execute(pool).await.unwrap();
 }
+
+#[path = "r143_terminal_workspace_runtime.rs"]
+mod r143_terminal_workspace;

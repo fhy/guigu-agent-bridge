@@ -58,6 +58,7 @@ mod rebuild;
 mod rebuild_tests;
 mod receipt_lineage;
 mod rows;
+mod terminal_workspace;
 mod workflow;
 pub(crate) use workflow::require_workspace_history;
 pub(crate) mod stop_metadata;
@@ -124,6 +125,7 @@ pub(crate) async fn publish(
         .await
         .map_err(|_| state::refuse("retire-leases"))?;
     pre_accept::close(&mut tx, &scope, state, &now).await?;
+    terminal_workspace::close(&mut tx, &scope, state, proof).await?;
     let actual = match &state.post_ack {
         Some(expected) => Some(
             post_ack::publication::contain_and_readback(

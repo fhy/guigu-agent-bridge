@@ -2144,3 +2144,6 @@ mod writer_rollback_tests;
 
 #[path = "scoped_dispatch_tests.rs"]
 mod scoped_dispatch_tests;
+
+#[path = "setup_lease_tests.rs"]
+mod setup_lease;

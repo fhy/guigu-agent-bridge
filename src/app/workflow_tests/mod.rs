@@ -5,6 +5,7 @@ mod isolation;
 mod principal;
 mod settled_reap;
 mod setup;
+mod setup_timing;
 mod staged;
 mod success;
 mod uncertainty;

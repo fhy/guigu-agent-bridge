@@ -14,8 +14,14 @@ impl SqliteRuntimeStore {
         released: bool,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), sqlx::Error> {
-        let claims: Vec<String> = sqlx::query_scalar("SELECT claim_id FROM workspace_claims WHERE runtime_owner=? AND task_id=? AND owner_fence=? AND state='active'")
-            .bind(lease.owner.to_string()).bind(lease.task_id.to_string()).bind(super::to_i64(lease.fence).map_err(|_| sqlx::Error::Protocol("workspace fence overflow".into()))?).fetch_all(&mut *connection).await?;
+        // Disposable child regression only: reproduce the prior selector's
+        // omission while all terminal writes and process teardown stay real.
+        let include_recovery = released;
+        #[cfg(all(test, feature = "test-support"))]
+        let include_recovery = include_recovery
+            && std::env::var_os("R143_TEST_HISTORICAL_WORKSPACE_OMISSION").is_none();
+        let claims: Vec<String> = sqlx::query_scalar("SELECT claim_id FROM workspace_claims WHERE runtime_owner=? AND task_id=? AND owner_fence=? AND (state='active' OR (? AND state='recovery_needed'))")
+            .bind(lease.owner.to_string()).bind(lease.task_id.to_string()).bind(super::to_i64(lease.fence).map_err(|_| sqlx::Error::Protocol("workspace fence overflow".into()))?).bind(include_recovery).fetch_all(&mut *connection).await?;
         for claim in claims {
             let mutation = self.prepare(connection, "workspace_claims", &claim).await?;
             if released {

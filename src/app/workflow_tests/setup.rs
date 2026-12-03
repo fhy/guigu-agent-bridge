@@ -8,6 +8,17 @@ impl G17Workflow {
         scoped: bool,
         start: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Self {
+        Self::with_timing(scoped, start, None).await
+    }
+
+    pub(super) async fn with_timing(
+        scoped: bool,
+        start: Option<tokio::sync::oneshot::Receiver<()>>,
+        timing: Option<(
+            Arc<dyn crate::runtime::RuntimeClock>,
+            Arc<dyn crate::runtime::RuntimeTimer>,
+        )>,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let (registry, reload) = configured_principals(&root);
         let pool = connect(root.path().join("state.db")).await.unwrap();
@@ -49,7 +60,7 @@ impl G17Workflow {
             &token,
             replies_sent.clone(),
         );
-        let leased = leased_dispatcher(&root, &pool, &recovery, &dispatcher);
+        let leased = leased_dispatcher(&root, &pool, &recovery, &dispatcher, timing);
         let (bus, events, worker) = start_worker(
             &registry,
             &repository,
@@ -222,7 +233,13 @@ fn leased_dispatcher(
     pool: &sqlx::SqlitePool,
     recovery: &Option<crate::storage::recovery_eligibility::RecoveryScope>,
     dispatcher: &AcpDispatcher,
+    timing: Option<(
+        Arc<dyn crate::runtime::RuntimeClock>,
+        Arc<dyn crate::runtime::RuntimeTimer>,
+    )>,
 ) -> Arc<LeasedAcpDispatcher> {
+    let (clock, timer) =
+        timing.unwrap_or_else(|| (Arc::new(SystemRuntimeClock), Arc::new(TokioRuntimeTimer)));
     let leased = Arc::new(LeasedAcpDispatcher::new(
         dispatcher.clone(),
         SqliteRuntimeStore::new_scoped(pool.clone(), recovery.clone()),
@@ -235,8 +252,8 @@ fn leased_dispatcher(
             max_observed_output_bytes: 4096,
             lease_ttl: std::time::Duration::from_secs(30),
         },
-        Arc::new(SystemRuntimeClock),
-        Arc::new(TokioRuntimeTimer),
+        clock,
+        timer,
         Arc::new(RuntimeMetrics::default()),
     ));
     leased
