@@ -1,6 +1,8 @@
 use super::*;
 use crate::storage::owner_observation::{FinalObservation, fresh_timestamp};
 use crate::storage::recovery_eligibility::{RowIdentity, writer};
+use chrono::Utc;
+use std::time::Instant;
 
 pub(super) async fn evidence_identity(
     connection: &mut sqlx::SqliteConnection,
@@ -109,6 +111,45 @@ impl ReliabilityStore {
         ))
     }
 
+    /// Publish a heartbeat using a sample taken after all asynchronous
+    /// validation and writer-lock waits. The caller has already authenticated
+    /// the executable fingerprint; this method only refreshes process evidence
+    /// at the transaction boundary and keeps the existing clock/fence/CAS
+    /// predicates unchanged.
+    pub(crate) async fn publish_owner_heartbeat_live(
+        &self,
+        token: &str,
+        fingerprint: &str,
+    ) -> Result<super::OwnerHeartbeatOutcome, ReliabilityError> {
+        let writer_started = Instant::now();
+        let mut transaction = writer::begin(&self.pool, self.recovery.as_ref()).await?;
+        tracing::debug!(
+            component = "owner-heartbeat",
+            phase = "writer-acquisition",
+            elapsed_ms = writer_started.elapsed().as_millis() as u64,
+            "owner heartbeat writer acquired"
+        );
+        let transaction_started = Instant::now();
+        let outcome = self
+            .publish_owner_heartbeat_in_transaction(&mut transaction, token, fingerprint, None)
+            .await?;
+        tracing::debug!(
+            component = "owner-heartbeat",
+            phase = "transaction",
+            elapsed_ms = transaction_started.elapsed().as_millis() as u64,
+            "owner heartbeat transaction prepared"
+        );
+        let commit_started = Instant::now();
+        transaction.commit().await?;
+        tracing::debug!(
+            component = "owner-heartbeat",
+            phase = "commit",
+            elapsed_ms = commit_started.elapsed().as_millis() as u64,
+            "owner heartbeat transaction committed"
+        );
+        Ok(outcome)
+    }
+
     pub(crate) async fn publish_owner_heartbeat_diagnostic(
         &self,
         token: &str,
@@ -117,41 +158,73 @@ impl ReliabilityStore {
         evidence: &RuntimeOwnerEvidence,
     ) -> Result<super::OwnerHeartbeatOutcome, ReliabilityError> {
         let mut transaction = writer::begin(&self.pool, self.recovery.as_ref()).await?;
+        let outcome = self
+            .publish_owner_heartbeat_in_transaction(
+                &mut transaction,
+                token,
+                fingerprint,
+                Some((now, evidence)),
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(outcome)
+    }
+
+    async fn publish_owner_heartbeat_in_transaction(
+        &self,
+        transaction: &mut writer::ScopedTransaction<'_>,
+        token: &str,
+        fingerprint: &str,
+        supplied: Option<(&str, &RuntimeOwnerEvidence)>,
+    ) -> Result<super::OwnerHeartbeatOutcome, ReliabilityError> {
         let current = sqlx::query("SELECT e.* FROM runtime_owner_evidence e JOIN runtime_instances r USING(instance_token) WHERE e.instance_token=? AND e.is_current=1 AND e.state='live' AND r.state='active'")
-            .bind(token).fetch_optional(&mut *transaction).await?;
+            .bind(token).fetch_optional(&mut **transaction).await?;
         let Some(current) = current else {
             return Ok(super::OwnerHeartbeatOutcome::NoOwner);
         };
-        let same_capture = chrono::DateTime::parse_from_rfc3339(now)
+        let revision = current
+            .get::<i64, _>("evidence_revision")
+            .checked_add(1)
+            .ok_or(ReliabilityError::Malformed)?;
+        let (now, evidence) = supplied.map_or_else(
+            || {
+                (
+                    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                    RuntimeOwnerEvidence::capture().unwrap_or(RuntimeOwnerEvidence {
+                        pid: 0,
+                        proc_starttime: 0,
+                        boot_id: String::new(),
+                        boottime_ns: 0,
+                    }),
+                )
+            },
+            |(now, evidence)| (now.to_owned(), evidence.clone()),
+        );
+        let same_capture = chrono::DateTime::parse_from_rfc3339(&now)
             .ok()
             .zip(
                 chrono::DateTime::parse_from_rfc3339(&current.get::<String, _>("captured_at")).ok(),
             )
             .is_some_and(|(now, previous)| now == previous);
         let refusal = self
-            .clock_refusal(&current, fingerprint, now, evidence)
+            .clock_refusal(&current, fingerprint, &now, &evidence)
             .or(same_capture.then_some("duplicate-capture"));
         let valid = refusal.is_none();
-        let revision = current
-            .get::<i64, _>("evidence_revision")
-            .checked_add(1)
-            .ok_or(ReliabilityError::Malformed)?;
         let owner_identity = writer::text_identity("runtime_instances", token)?;
         let owner_mutation =
-            writer::prepare_mutation(&mut transaction, self.recovery.as_ref(), &owner_identity)
-                .await?;
-        let identity = evidence_identity(&mut transaction, token, revision - 1).await?;
+            writer::prepare_mutation(transaction, self.recovery.as_ref(), &owner_identity).await?;
+        let identity = evidence_identity(transaction, token, revision - 1).await?;
         let mutation =
-            writer::prepare_mutation(&mut transaction, self.recovery.as_ref(), &identity).await?;
+            writer::prepare_mutation(transaction, self.recovery.as_ref(), &identity).await?;
         sqlx::query("UPDATE runtime_owner_evidence SET is_current=0 WHERE instance_token=? AND is_current=1")
-            .bind(token).execute(&mut *transaction).await?;
-        writer::complete_mutation(&mut transaction, self.recovery.as_ref(), mutation).await?;
+            .bind(token).execute(&mut **transaction).await?;
+        writer::complete_mutation(transaction, self.recovery.as_ref(), mutation).await?;
         sqlx::query("INSERT INTO runtime_owner_evidence(instance_token,runtime_generation,evidence_revision,state,pid,proc_starttime,process_fingerprint,boot_id,boottime_ns,captured_at,barrier_epoch,barrier_state,in_flight_spawns,child_scan_state,child_snapshot,is_current,max_age_seconds) SELECT instance_token,runtime_generation,?,?,pid,proc_starttime,process_fingerprint,boot_id,?, ?,barrier_epoch,barrier_state,in_flight_spawns,child_scan_state,child_snapshot,1,max_age_seconds FROM runtime_owner_evidence WHERE instance_token=? AND evidence_revision=?")
             .bind(revision).bind(if valid { "live" } else { "unknown" })
             .bind(if valid { evidence.boottime_ns } else { current.get("boottime_ns") })
-            .bind(now).bind(token).bind(revision - 1).execute(&mut *transaction).await?;
-        let identity = evidence_identity(&mut transaction, token, revision).await?;
-        writer::inserted(&mut transaction, self.recovery.as_ref(), &identity).await?;
+            .bind(&now).bind(token).bind(revision - 1).execute(&mut **transaction).await?;
+        let identity = evidence_identity(transaction, token, revision).await?;
+        writer::inserted(transaction, self.recovery.as_ref(), &identity).await?;
         if valid && self.recovery.is_none() {
             // In a scoped Matrix recovery generation, owner evidence is the
             // liveness source of truth. Do not rewrite runtime_instances' audit
@@ -162,11 +235,9 @@ impl ReliabilityStore {
             // ordinary (unscoped) generations retain the historical heartbeat
             // update and full lineage completion.
             sqlx::query("UPDATE runtime_instances SET heartbeat_at=? WHERE instance_token=? AND state='active'")
-                .bind(now).bind(token).execute(&mut *transaction).await?;
-            writer::complete_mutation(&mut transaction, self.recovery.as_ref(), owner_mutation)
-                .await?;
+                .bind(&now).bind(token).execute(&mut **transaction).await?;
+            writer::complete_mutation(transaction, self.recovery.as_ref(), owner_mutation).await?;
         }
-        transaction.commit().await?;
         Ok(match refusal {
             None => super::OwnerHeartbeatOutcome::Published,
             Some(reason) => super::OwnerHeartbeatOutcome::EvidenceRefused(reason),

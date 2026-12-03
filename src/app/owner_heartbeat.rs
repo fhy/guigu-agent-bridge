@@ -68,15 +68,6 @@ async fn publish(
     token: &str,
     executable: &crate::storage::owner_executable::RuntimeExecutable,
 ) -> bool {
-    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
-    let evidence = crate::storage::RuntimeOwnerEvidence::capture().unwrap_or(
-        crate::storage::RuntimeOwnerEvidence {
-            pid: 0,
-            proc_starttime: 0,
-            boot_id: String::new(),
-            boottime_ns: 0,
-        },
-    );
     let validation_started = Instant::now();
     let fingerprint = match executable.validate_with_reason().await {
         Ok(fingerprint) => fingerprint,
@@ -85,9 +76,15 @@ async fn publish(
             String::new()
         }
     };
+    tracing::debug!(
+        component = "owner-heartbeat",
+        phase = "validation",
+        elapsed_ms = validation_started.elapsed().as_millis() as u64,
+        "owner heartbeat validation completed"
+    );
     let started = Instant::now();
     let reason = match store
-        .publish_owner_heartbeat_diagnostic(token, &fingerprint, &now, &evidence)
+        .publish_owner_heartbeat_live(token, &fingerprint)
         .await
     {
         Ok(crate::storage::OwnerHeartbeatOutcome::Published) => return true,

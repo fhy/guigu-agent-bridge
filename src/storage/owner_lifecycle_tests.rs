@@ -592,3 +592,70 @@ async fn heartbeat_stale_preparation_refuses_and_fresh_generation_publishes() {
     );
     fixture.pool.close().await;
 }
+
+#[tokio::test]
+async fn heartbeat_live_capture_survives_delayed_validation() {
+    let stale_fixture = Fixture::new().await;
+    let stale_store =
+        ReliabilityStore::with_owner_evidence_window(stale_fixture.pool.clone(), 1).unwrap();
+    assert!(
+        stale_store
+            .begin_runtime_with_evidence(
+                &stale_fixture.token,
+                "fingerprint",
+                &Utc::now().to_rfc3339(),
+                &stale_fixture.evidence,
+            )
+            .await
+            .unwrap()
+    );
+    let stale_now = (Utc::now() - chrono::Duration::seconds(40)).to_rfc3339();
+    assert_eq!(
+        stale_store
+            .publish_owner_heartbeat_diagnostic(
+                &stale_fixture.token,
+                "fingerprint",
+                &stale_now,
+                &stale_fixture.evidence,
+            )
+            .await
+            .unwrap(),
+        crate::storage::OwnerHeartbeatOutcome::EvidenceRefused("capture-clock")
+    );
+    stale_fixture.pool.close().await;
+
+    let fixture = Fixture::new().await;
+    let store = fixture.store.clone();
+    let actual_evidence = RuntimeOwnerEvidence::capture().unwrap();
+    let fingerprint = RuntimeOwnerEvidence::fingerprint().unwrap();
+    assert!(
+        store
+            .begin_runtime_with_evidence(
+                &fixture.token,
+                &fingerprint,
+                &Utc::now().to_rfc3339(),
+                &actual_evidence,
+            )
+            .await
+            .unwrap()
+    );
+    // Model executable validation consuming time before the live transaction
+    // starts; the sample must be taken after this await.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    assert_eq!(
+        store
+            .publish_owner_heartbeat_live(&fixture.token, &fingerprint)
+            .await
+            .unwrap(),
+        crate::storage::OwnerHeartbeatOutcome::Published
+    );
+    let current: (String, i64) = sqlx::query_as(
+        "SELECT state,evidence_revision FROM runtime_owner_evidence WHERE instance_token=? AND is_current=1",
+    )
+    .bind(&fixture.token)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(current, ("live".into(), 2));
+    fixture.pool.close().await;
+}
