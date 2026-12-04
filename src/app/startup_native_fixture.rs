@@ -71,11 +71,26 @@ pub(super) async fn server(f: &Fixture) -> (MockServer, Stream) {
             .mount(&server)
             .await;
     }
+    // Model the server's durable device directory, including subsequent uploads.
+    // Freezing the first upload returned stale keys after a cancelled SDK startup.
+    let keys = Arc::new(Mutex::new(serde_json::Value::Null));
+    let uploaded = keys.clone();
     Mock::given(method("POST"))
         .and(path_regex("/_matrix/client/.*/keys/upload"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"one_time_key_counts":{}})))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            if body["device_keys"].is_object() {
+                *uploaded.lock().unwrap() = body["device_keys"].clone();
+            }
+            ResponseTemplate::new(200).set_body_json(json!({"one_time_key_counts":{}}))
+        })
         .mount(&server)
         .await;
+    Mock::given(method("POST"))
+        .and(path_regex("/_matrix/client/.*/keys/query"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(200).set_body_json(json!({"failures":{},"device_keys":{"@bridge:example.test":{"R144":keys.lock().unwrap().clone()}}}))
+        }).mount(&server).await;
     let stream = Stream(Arc::new(Mutex::new(("B".into(), vec![]))));
     Mock::given(method("GET"))
         .and(path_regex("/_matrix/client/.*/sync"))
@@ -133,25 +148,31 @@ async fn seed_device(f: &Fixture, server: &MockServer) {
         .encryption()
         .wait_for_e2ee_initialization_tasks()
         .await;
-    let requests = server.received_requests().await.unwrap();
-    let upload = requests
-        .iter()
-        .find(|r| r.url.path().ends_with("/keys/upload"))
-        .unwrap();
-    let upload: serde_json::Value = serde_json::from_slice(&upload.body).unwrap();
-    Mock::given(method("POST")).and(path_regex("/_matrix/client/.*/keys/query")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"failures":{},"device_keys":{"@bridge:example.test":{"R144":upload["device_keys"]}}}))).mount(server).await;
 }
 
 pub(super) async fn start(f: &Fixture, server: &MockServer) -> AppRuntime {
-    let runtime = Box::pin(AppRuntime::start_config_inner(
+    let capture = crate::test_diagnostics::Capture::default();
+    use tracing::instrument::WithSubscriber;
+    let result = Box::pin(AppRuntime::start_config_inner(
         f.path.clone(),
         config(f, &server.uri()),
         Arc::new(crate::a2a::NoFault),
         WorkerTime::default(),
         StartupControl::default(),
     ))
-    .await
-    .unwrap();
+    .with_subscriber(capture.subscriber())
+    .await;
+    if result.is_err() {
+        eprintln!(
+            "R143_START8 restart failed: {:?}\n{}",
+            result.as_ref().err(),
+            capture.output()
+        );
+        for request in server.received_requests().await.unwrap() {
+            eprintln!("fixture request: {} {}", request.method, request.url);
+        }
+    }
+    let runtime = result.unwrap();
     let ready = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let state = runtime.health_state().snapshot().await;

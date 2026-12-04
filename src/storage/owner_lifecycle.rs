@@ -116,6 +116,7 @@ impl ReliabilityStore {
     /// the executable fingerprint; this method only refreshes process evidence
     /// at the transaction boundary and keeps the existing clock/fence/CAS
     /// predicates unchanged.
+    #[tracing::instrument(skip_all)]
     pub(crate) async fn publish_owner_heartbeat_live(
         &self,
         token: &str,

@@ -297,6 +297,7 @@ pub struct AppRuntime {
     health_state: Arc<HealthState>,
     health: Option<HealthServer>,
     matrix_sync: Option<MatrixSyncHandle>,
+    matrix_startup_lease: Option<crate::matrix::MatrixSyncLease>,
     ingress: Option<MatrixIngressHandle>,
     bus: Option<Arc<dyn crate::bus::Bus>>,
     worker: Option<tokio::task::JoinHandle<Result<(), crate::bus::WorkerError>>>,
@@ -1092,6 +1093,7 @@ impl AppRuntime {
             health_state,
             health: None,
             matrix_sync: None,
+            matrix_startup_lease: None,
             ingress: None,
             bus: None,
             worker: None,
@@ -1345,14 +1347,20 @@ impl AppRuntime {
 
             startup.check(&first_failure)?;
             let matrix = if let Some(client) = matrix_client {
-                let (active, sync) = super::matrix_recovery::prepare_sync(
+                let (active, sync) = super::matrix_recovery::prepare_sync_cancellable(
                     client,
                     &config,
                     &pool,
                     &runtime_instance,
                     recovery_scope.clone(),
+                    startup.receiver(),
                 )
                 .await?;
+                // Own the acquired lease across every remaining assembly await.
+                // Transfer it to the sync handle only after that handle exists.
+                runtime.matrix_startup_lease = sync.startup_lease();
+                startup.before_matrix_handoff().await;
+                startup.check(&first_failure)?;
                 output_spool
                     .recover_cleanup(
                         &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
@@ -1422,7 +1430,8 @@ impl AppRuntime {
                     recovery_scope.clone(),
                 )
                 .await?;
-                startup.check(&first_failure)?;
+                // No cancellation/error exit between acquiring OutboxDrain and
+                // installing its owned shutdown handle below.
                 let outbox = crate::app::OutboxDrain::new(outbox_store, outbox_sender, 64);
                 let outbox_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
                 runtime.health_state.register_required(outbox_alive.clone());
@@ -1511,6 +1520,7 @@ impl AppRuntime {
                     MatrixPhase::Ready,
                 );
                 runtime.matrix_sync = Some(sync_handle);
+                runtime.matrix_startup_lease.take();
                 runtime.ingress = Some(ingress);
                 runtime.outbox = Some(outbox_owner);
                 runtime.output_drain = Some(output_owner);
@@ -1645,7 +1655,7 @@ impl AppRuntime {
     pub async fn shutdown(mut self) -> Result<(), AppError> {
         self.health_state.matrix().stop();
         let mut shutdown_error = None;
-        let mut matrix_lease = None;
+        let mut matrix_lease = self.matrix_startup_lease.take();
         self.health_state.set_owner(OwnerState::Stopping);
         if let Some(heartbeat) = self.heartbeat.take() {
             heartbeat.stop().await;

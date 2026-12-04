@@ -39,12 +39,25 @@ pub(super) async fn outbox_store(
     ))
 }
 
+#[cfg(test)]
 pub(super) async fn prepare_sync(
     client: MatrixClient,
     config: &Config,
     pool: &SqlitePool,
     runtime: &str,
     recovery_scope: Option<crate::storage::recovery_eligibility::RecoveryScope>,
+) -> Result<(MatrixClient, MatrixSync), AppError> {
+    let (_sender, cancelled) = tokio::sync::watch::channel(false);
+    prepare_sync_cancellable(client, config, pool, runtime, recovery_scope, cancelled).await
+}
+
+pub(super) async fn prepare_sync_cancellable(
+    client: MatrixClient,
+    config: &Config,
+    pool: &SqlitePool,
+    runtime: &str,
+    recovery_scope: Option<crate::storage::recovery_eligibility::RecoveryScope>,
+    cancelled: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(MatrixClient, MatrixSync), AppError> {
     let recovery = MatrixRecoveryStore::new_scoped(pool.clone(), recovery_scope.clone());
     recovery
@@ -59,6 +72,7 @@ pub(super) async fn prepare_sync(
     if control.operation_id.trim().is_empty() || control.restart_hold_state.is_some() {
         return Err(AppError::Runtime);
     }
+    check_cancelled(&cancelled)?;
     let mut activation_epoch = None;
     match control.phase.as_str() {
         "baseline" if control.watermark.is_none() => {
@@ -93,10 +107,15 @@ pub(super) async fn prepare_sync(
                 )
                 .await
                 .map_err(|_| AppError::Runtime)?;
-            let baseline = client
-                .baseline_sync_token()
-                .await
-                .map_err(|_| AppError::Matrix)?;
+            let mut cancelled = cancelled.clone();
+            let baseline = tokio::select! {
+                biased;
+                _ = async { let _ = cancelled.wait_for(|value| *value).await; } => {
+                    recovery.release_component_lease("MatrixSync", runtime, epoch, &Utc::now().to_rfc3339()).await.map_err(|_| AppError::Runtime)?;
+                    return Err(AppError::Assembly("startup cancelled"));
+                }
+                result = client.baseline_sync_token() => result.map_err(|_| AppError::Matrix)?,
+            };
             if baseline.is_empty() {
                 return Err(AppError::Matrix);
             }
@@ -176,10 +195,42 @@ pub(super) async fn prepare_sync(
             })
             .map_err(|_| AppError::Runtime)?;
     }
-    let active = client
-        .isolated_active()
-        .await
-        .map_err(|_| AppError::Matrix)?;
+    let active = async {
+        check_cancelled(&cancelled)?;
+        let started = std::time::Instant::now();
+        // Client construction may own SDK initialization: await it, then check
+        // cancellation before any sync request is started.
+        let active = client
+            .isolated_active()
+            .await
+            .map_err(|_| AppError::Matrix)?;
+        tracing::debug!(
+            phase = "isolated-active",
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "Matrix startup"
+        );
+        check_cancelled(&cancelled)?;
+        Ok::<_, AppError>(active)
+    }
+    .await;
+    let active = match active {
+        Ok(active) => active,
+        Err(error) => {
+            let released = recovery
+                .release_component_lease("MatrixSync", runtime, epoch, &Utc::now().to_rfc3339())
+                .await
+                .is_ok();
+            tracing::debug!(
+                phase = "startup-component-cleanup",
+                released,
+                "Matrix startup"
+            );
+            if !released {
+                return Err(AppError::Runtime);
+            }
+            return Err(error);
+        }
+    };
     let sync = MatrixSync::new(
         active.clone(),
         Arc::new(SqliteSyncTokenStore::new(pool.clone())),
@@ -195,8 +246,29 @@ pub(super) async fn prepare_sync(
         .with_component_owner(runtime.to_owned())
     })
     .map_err(|_| AppError::Matrix)?;
-    sync.rebuild_state().await.map_err(|_| AppError::Matrix)?;
+    let started = std::time::Instant::now();
+    let rebuilt = sync
+        .rebuild_state_cancellable(cancelled)
+        .await
+        .map_err(|_| AppError::Matrix)?;
+    tracing::debug!(
+        phase = "rebuild",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        rebuilt,
+        "Matrix startup"
+    );
+    if !rebuilt {
+        return Err(AppError::Assembly("startup cancelled"));
+    }
     Ok((active, sync))
+}
+
+fn check_cancelled(cancelled: &tokio::sync::watch::Receiver<bool>) -> Result<(), AppError> {
+    if *cancelled.borrow() {
+        Err(AppError::Assembly("startup cancelled"))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

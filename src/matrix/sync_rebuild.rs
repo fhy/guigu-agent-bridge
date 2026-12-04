@@ -4,7 +4,20 @@ use crate::matrix::rebuild_gap::{self, Failure};
 use matrix_sdk::sync::SyncResponse;
 
 impl MatrixSync {
+    pub(crate) fn startup_lease(&self) -> Option<MatrixSyncLease> {
+        self.recovery.clone().map(MatrixSyncLease::new)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn rebuild_state(&self) -> Result<(), MatrixError> {
+        let (_sender, cancelled) = tokio::sync::watch::channel(false);
+        self.rebuild_state_cancellable(cancelled).await.map(|_| ())
+    }
+
+    pub(crate) async fn rebuild_state_cancellable(
+        &self,
+        mut cancelled: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<bool, MatrixError> {
         let recovery = self.recovery.as_ref().ok_or(MatrixError::Configuration)?;
         // SDK sync mutates its local response cache even when Bridge refuses the
         // response. Reusing that client can elide an identical next_batch. A
@@ -17,8 +30,13 @@ impl MatrixSync {
             .load()
             .await?
             .ok_or(MatrixError::CutoverRefused)?;
-        let result = guarded(recovery, self.rebuild_response(&token)).await;
+        let result =
+            guarded_cancellable(recovery, self.rebuild_response(&token), &mut cancelled).await;
         let result = match result {
+            Guarded::Cancelled => {
+                MatrixSyncLease::new(recovery.clone()).release().await?;
+                return Ok(false);
+            }
             Guarded::Lost(failure) => return Err(failure.reported()),
             Guarded::Finished(result) => result,
         };
@@ -36,6 +54,10 @@ impl MatrixSync {
             );
             return Err(result.err().map_or(MatrixError::Storage, |f| f.error));
         }
+        if *cancelled.borrow() {
+            MatrixSyncLease::new(recovery.clone()).release().await?;
+            return Ok(false);
+        }
         match result {
             Ok(response) => {
                 *self
@@ -46,7 +68,7 @@ impl MatrixSync {
                     .initial_response
                     .lock()
                     .map_err(|_| MatrixError::Storage)? = Some(response);
-                Ok(())
+                Ok(true)
             }
             Err(failure) => {
                 finish_failure(recovery, &failure).await;
@@ -68,6 +90,8 @@ impl MatrixSync {
             )
             .await
             .map_err(|error| {
+                #[cfg(test)]
+                tracing::debug!(?error, "loopback startup sync failure");
                 let mut failure = Failure::new("sync-response");
                 failure.error = classify_sdk_error(error);
                 failure
@@ -103,6 +127,7 @@ async fn coverage<T>(work: impl Future<Output = Result<T, Failure>>) -> Result<T
 enum Guarded<T> {
     Finished(Result<T, Failure>),
     Lost(Failure),
+    Cancelled,
 }
 
 async fn renew(recovery: &RecoveryBinding) -> Result<(), MatrixError> {
@@ -118,30 +143,67 @@ async fn renew(recovery: &RecoveryBinding) -> Result<(), MatrixError> {
         .map_err(|_| MatrixError::Storage)
 }
 
+#[cfg(test)]
 async fn guarded<T>(
     recovery: &RecoveryBinding,
     work: impl Future<Output = Result<T, Failure>>,
 ) -> Guarded<T> {
+    let (_sender, mut cancelled) = tokio::sync::watch::channel(false);
+    guarded_cancellable(recovery, work, &mut cancelled).await
+}
+
+async fn guarded_cancellable<T>(
+    recovery: &RecoveryBinding,
+    work: impl Future<Output = Result<T, Failure>>,
+    cancelled: &mut tokio::sync::watch::Receiver<bool>,
+) -> Guarded<T> {
+    guarded_with_period(recovery, work, cancelled, Duration::from_secs(15)).await
+}
+
+async fn guarded_with_period<T>(
+    recovery: &RecoveryBinding,
+    work: impl Future<Output = Result<T, Failure>>,
+    cancelled: &mut tokio::sync::watch::Receiver<bool>,
+    period: Duration,
+) -> Guarded<T> {
+    // Never drop a begun lease transaction, including cancellation during its
+    // serial/BEGIN wait. Resolve it, then leave via exact teardown.
     if renew(recovery).await.is_err() {
         return Guarded::Lost(Failure::storage("initial-lease-renewal"));
     }
-    let maintain = async {
-        let period = Duration::from_secs(15);
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            if renew(recovery).await.is_err() {
-                return Failure::storage("lease-renewal");
+    if *cancelled.borrow() {
+        return Guarded::Cancelled;
+    }
+    tokio::pin!(work);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = async { let _ = cancelled.wait_for(|value| *value).await; } => return Guarded::Cancelled,
+            result = &mut work => return Guarded::Finished(result),
+            _ = tick.tick() => {}
+        }
+        let renewal = renew(recovery);
+        tokio::pin!(renewal);
+        // Poll network and renewal together: neither may deadlock the other.
+        // Completion/cancellation joins an in-flight mutation instead of dropping it.
+        tokio::select! {
+            biased;
+            _ = async { let _ = cancelled.wait_for(|value| *value).await; } => {
+                return if renewal.await.is_err() {
+                    Guarded::Lost(Failure::storage("lease-renewal"))
+                } else { Guarded::Cancelled };
+            }
+            result = &mut work => {
+                return if renewal.await.is_err() {
+                    Guarded::Lost(result.err().unwrap_or_else(|| Failure::storage("lease-renewal")))
+                } else { Guarded::Finished(result) };
+            }
+            result = &mut renewal => {
+                if result.is_err() { return Guarded::Lost(Failure::storage("lease-renewal")); }
             }
         }
-    };
-    // Keep both futures polled when either waits for a writer. A timer arm
-    // awaiting renewal inline could deadlock work holding that same writer.
-    tokio::select! {
-        biased;
-        failure = maintain => Guarded::Lost(failure),
-        result = work => Guarded::Finished(result),
     }
 }
 

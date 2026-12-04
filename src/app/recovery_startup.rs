@@ -90,6 +90,7 @@ impl AppRuntime {
             health_state,
             health,
             matrix_sync: None,
+            matrix_startup_lease: None,
             ingress: None,
             bus: None,
             worker: None,

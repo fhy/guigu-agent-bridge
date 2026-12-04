@@ -53,7 +53,7 @@ pub use router::{
     DurableMatrixAdmission, MatrixAdmissionFuture, RouteError, RoutePolicy, route_event,
     route_event_durable, route_event_with_monitor, route_workflow,
 };
-pub(crate) use sync::FailureObserver;
+pub(crate) use sync::{FailureObserver, MatrixSyncLease};
 pub use sync::{
     MatrixSync, MatrixSyncHandle, MemorySyncTokenStore, MissingRoomKeyObserver,
     RawMatrixEventConsumer, SqliteSyncTokenStore, SyncTokenFuture, SyncTokenStore,

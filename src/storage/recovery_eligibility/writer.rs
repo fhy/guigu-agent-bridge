@@ -1,4 +1,4 @@
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{SqlSafeStr, SqliteConnection, SqlitePool};
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicI64, Ordering},
@@ -40,6 +40,7 @@ pub struct RecoveryScope {
     anchors: Vec<RowIdentity>,
     revision: Arc<AtomicI64>,
     serial: Arc<Mutex<()>>,
+    read_serial: Arc<Mutex<()>>,
     matrix_fence: Arc<OnceLock<LiveFence>>,
     runtime_executable: Arc<OnceLock<crate::storage::owner_executable::RuntimeExecutable>>,
 }
@@ -129,6 +130,7 @@ impl RecoveryScope {
             anchors: Vec::new(),
             revision: Arc::new(AtomicI64::new(revision)),
             serial: Arc::new(Mutex::new(())),
+            read_serial: Arc::new(Mutex::new(())),
             matrix_fence: Arc::new(OnceLock::new()),
             runtime_executable: Arc::new(OnceLock::new()),
         }
@@ -162,39 +164,140 @@ impl RecoveryScope {
     }
 }
 
+#[tracing::instrument(name="scoped-write", skip_all, fields(request=next_request()))]
 pub(crate) async fn begin<'pool>(
     pool: &'pool SqlitePool,
     scope: Option<&RecoveryScope>,
 ) -> Result<ScopedTransaction<'pool>, sqlx::Error> {
+    let started = std::time::Instant::now();
     let guard = match scope {
         Some(scope) => Some(scope.serial.clone().lock_owned().await),
         None => None,
     };
-    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-    validate_scope(&mut transaction, scope).await?;
+    tracing::debug!(
+        phase = "serial-wait",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "recovery writer"
+    );
+    let started = std::time::Instant::now();
+    let serial_acquired = started;
+    let connection = pool.acquire().await?;
+    tracing::debug!(
+        phase = "pool-acquire",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "recovery writer"
+    );
+    let started = std::time::Instant::now();
+    let mut transaction =
+        sqlx::Transaction::begin(connection, Some("BEGIN IMMEDIATE".into_sql_str())).await?;
+    tracing::debug!(
+        phase = "sql-begin",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "recovery writer"
+    );
+    let started = std::time::Instant::now();
+    if let Err(error) = validate_scope(&mut transaction, scope).await {
+        transaction.rollback().await?;
+        return Err(error);
+    }
+    tracing::debug!(
+        phase = "authority",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "recovery writer"
+    );
     Ok(ScopedTransaction::new(
         transaction,
         scope.map(|scope| scope.revision.clone()),
         guard,
-    ))
+    )
+    .with_serial_acquired(serial_acquired))
 }
 
+#[tracing::instrument(name="contained-read", skip_all, fields(request=next_request()))]
 pub(crate) async fn begin_contained_read<'pool>(
     pool: &'pool SqlitePool,
     scope: Option<&RecoveryScope>,
-) -> Result<(ScopedTransaction<'pool>, Option<crate::native_succession::contained::Contained>), sqlx::Error> {
+) -> Result<
+    (
+        ScopedTransaction<'pool>,
+        Option<crate::native_succession::contained::Contained>,
+    ),
+    sqlx::Error,
+> {
+    // Preserve bounded read fanout: one long containment reader per scope,
+    // without spending the writer lock or all pooled connections on history.
+    // Lock order is read_serial -> serial -> pool; writers never take read_serial.
+    let started = std::time::Instant::now();
+    let read_guard = match scope {
+        Some(scope) => Some(scope.read_serial.clone().lock_owned().await),
+        None => None,
+    };
+    tracing::debug!(
+        phase = "read-consumer-queue",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "recovery reader"
+    );
+    let started = std::time::Instant::now();
     let guard = match scope {
         Some(scope) => Some(scope.serial.clone().lock_owned().await),
         None => None,
     };
-    let mut transaction = ScopedTransaction::new(pool.begin().await?, None, guard);
-    let contained = match contained_for_scope(&mut transaction, scope).await {
+    tracing::debug!(
+        phase = "read-serial-wait",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "recovery reader"
+    );
+    let started = std::time::Instant::now();
+    let connection = pool.acquire().await?;
+    tracing::debug!(
+        phase = "read-pool-acquire",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "recovery reader"
+    );
+    let started = std::time::Instant::now();
+    let mut transaction = sqlx::Transaction::begin(connection, None).await?;
+    // BEGIN is deferred. Pin the main-database snapshot before releasing the
+    // serial lock, and freeze the matching in-memory context revision under it.
+    // Consumers only read/rollback this transaction; they never gain write
+    // authority from containment. WAL writers can progress during authentication.
+    sqlx::query("SELECT singleton FROM runtime_eligibility_context")
+        .fetch_all(&mut *transaction)
+        .await?;
+    let context = scope
+        .filter(|scope| scope.domain != EffectDomain::LocalHold)
+        .map(RecoveryScope::context);
+    tracing::debug!(
+        phase = "read-snapshot",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "recovery reader"
+    );
+    drop(guard);
+    let mut transaction = ScopedTransaction::new(transaction, None, read_guard);
+    let started = std::time::Instant::now();
+    let result = match context {
+        Some(
+            context @ EligibilityContext::NonAdmin {
+                matrix_enabled: true,
+                matrix_operation: Some(_),
+                ..
+            },
+        ) => crate::native_succession::contained::read(&mut transaction, &context)
+            .await
+            .map(Some),
+        _ => Ok(None),
+    };
+    let contained = match result {
         Ok(contained) => contained,
         Err(error) => {
             transaction.rollback().await?;
             return Err(error);
         }
     };
+    tracing::debug!(
+        phase = "contained-authentication",
+        elapsed_us = started.elapsed().as_micros() as u64,
+        "recovery reader"
+    );
     Ok((transaction, contained))
 }
 
@@ -203,12 +306,19 @@ pub(crate) async fn contained_for_scope(
     connection: &mut SqliteConnection,
     scope: Option<&RecoveryScope>,
 ) -> Result<Option<crate::native_succession::contained::Contained>, sqlx::Error> {
-    let context = scope.filter(|scope| scope.domain != EffectDomain::LocalHold)
+    let context = scope
+        .filter(|scope| scope.domain != EffectDomain::LocalHold)
         .map(RecoveryScope::context);
     match context {
-        Some(context @ EligibilityContext::NonAdmin {
-            matrix_enabled: true, matrix_operation: Some(_), ..
-        }) => crate::native_succession::contained::read(connection, &context).await.map(Some),
+        Some(
+            context @ EligibilityContext::NonAdmin {
+                matrix_enabled: true,
+                matrix_operation: Some(_),
+                ..
+            },
+        ) => crate::native_succession::contained::read(connection, &context)
+            .await
+            .map(Some),
         _ => Ok(None),
     }
 }
@@ -480,4 +590,9 @@ pub(crate) async fn route(
         )
         .await
     }
+}
+
+fn next_request() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }

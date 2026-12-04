@@ -51,16 +51,54 @@ async fn r144_expired_owner_child() {
             .await
             .unwrap()
     );
-    tokio::time::sleep(Duration::from_secs(31)).await;
-    let outcome = store
-        .publish_owner_heartbeat_diagnostic(
-            &token,
-            executable.fingerprint(),
-            &Utc::now().to_rfc3339(),
-            &RuntimeOwnerEvidence::capture().unwrap(),
-        )
+    let history: usize = std::env::var("R143_HISTORY_REVISIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    for _ in 0..history {
+        assert_eq!(
+            store
+                .publish_owner_heartbeat_live(&token, executable.fingerprint())
+                .await
+                .unwrap(),
+            crate::storage::OwnerHeartbeatOutcome::Published
+        );
+    }
+    if history > 0 {
+        let (captured, boot): (String, i64) = sqlx::query_as("SELECT captured_at,boottime_ns FROM runtime_owner_evidence WHERE instance_token=? AND is_current=1").bind(&token).fetch_one(&pool).await.unwrap();
+        let captured = chrono::DateTime::parse_from_rfc3339(&captured).unwrap();
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                if Utc::now().signed_duration_since(captured).num_seconds() > 30
+                    && RuntimeOwnerEvidence::capture().unwrap().boottime_ns - boot > 31_000_000_000
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
         .await
-        .unwrap();
+        .expect("both real proof clocks must expire");
+    } else {
+        tokio::time::sleep(Duration::from_secs(31)).await;
+    }
+    let outcome = if history > 0 {
+        store
+            .publish_owner_heartbeat_live(&token, executable.fingerprint())
+            .await
+            .unwrap()
+    } else {
+        store
+            .publish_owner_heartbeat_diagnostic(
+                &token,
+                executable.fingerprint(),
+                &Utc::now().to_rfc3339(),
+                &RuntimeOwnerEvidence::capture().unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    eprintln!("R143/R144 expiry outcome={outcome:?}, extra_history={history}");
     assert!(matches!(
         outcome,
         crate::storage::OwnerHeartbeatOutcome::EvidenceRefused("previous-capture-expired")
@@ -68,7 +106,7 @@ async fn r144_expired_owner_child() {
     let row=sqlx::query("SELECT r.state,e.state AS evidence,e.evidence_revision,e.barrier_state FROM runtime_instances r JOIN runtime_owner_evidence e USING(instance_token) WHERE e.is_current=1").fetch_one(&pool).await.unwrap();
     assert_eq!(row.get::<String, _>("state"), "active");
     assert_eq!(row.get::<String, _>("evidence"), "unknown");
-    assert_eq!(row.get::<i64, _>("evidence_revision"), 2);
+    assert_eq!(row.get::<i64, _>("evidence_revision"), 2 + history as i64);
     assert_eq!(row.get::<String, _>("barrier_state"), "open");
     no_work(&pool).await;
     pool.close().await;
@@ -203,3 +241,6 @@ async fn r144_foreign_identity_cannot_be_renewed_or_finalized() {
         "R144 foreign process refused, fresh recapture cannot renew unknown, joined gate cannot forge stopped evidence, business writes zero"
     );
 }
+
+#[path = "startup_contention_tests.rs"]
+mod contention;

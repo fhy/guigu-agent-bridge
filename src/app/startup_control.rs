@@ -9,6 +9,8 @@ pub(super) struct StartupControl {
     pub(super) recovery_delay: Duration,
     #[cfg(test)]
     pub(super) recovery_error: bool,
+    #[cfg(test)]
+    pub(super) matrix_handoff: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Default for StartupControl {
@@ -19,11 +21,17 @@ impl Default for StartupControl {
             recovery_delay: Duration::ZERO,
             #[cfg(test)]
             recovery_error: false,
+            #[cfg(test)]
+            matrix_handoff: None,
         }
     }
 }
 
 impl StartupControl {
+    pub(super) fn receiver(&self) -> watch::Receiver<bool> {
+        self.cancelled.subscribe()
+    }
+
     pub(super) fn cancel(&self) {
         self.cancelled.send_replace(true);
     }
@@ -42,6 +50,15 @@ impl StartupControl {
             return Err(AppError::Assembly("startup cancelled"));
         }
         Ok(())
+    }
+
+    pub(super) async fn before_matrix_handoff(&self) {
+        #[cfg(test)]
+        if let Some(barrier) = &self.matrix_handoff {
+            let mut cancelled = self.receiver();
+            barrier.notify_one();
+            let _ = cancelled.wait_for(|value| *value).await;
+        }
     }
 
     pub(super) async fn before_classification(&self) -> Result<(), AppError> {

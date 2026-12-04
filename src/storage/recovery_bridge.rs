@@ -215,6 +215,7 @@ impl MatrixRecoveryStore {
         Ok(())
     }
 
+    #[tracing::instrument(skip_all, fields(component = component))]
     pub async fn renew_component_lease(
         &self,
         component: &str,
@@ -255,6 +256,7 @@ impl MatrixRecoveryStore {
         Ok(())
     }
 
+    #[tracing::instrument(skip_all, fields(component = component))]
     pub(crate) async fn release_component_lease(
         &self,
         component: &str,
@@ -290,6 +292,7 @@ impl MatrixRecoveryStore {
         tx.commit().await
     }
 
+    #[tracing::instrument(skip_all, fields(component = component))]
     pub async fn acquire_component_lease(
         &self,
         component: &str,

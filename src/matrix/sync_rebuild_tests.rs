@@ -321,3 +321,6 @@ async fn history_refusal_teardown_rejects_pending_work_and_foreign_fence() {
         f.pool.close().await;
     }
 }
+
+#[path = "sync_rebuild_tests/start8.rs"]
+mod start8;
